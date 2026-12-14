@@ -72,6 +72,8 @@ exceptions. Agent guests are more privileged logically (may push branches / open
 job secrets) — that is a reason to keep the same narrow policy, not to widen it.
 
 - **Network:** libvirt NAT `ci-net`, bridge `virbr-ci`, subnet `192.168.67.0/24`
+- **DHCP:** pool `192.168.67.10`–`192.168.67.250` (~241 addresses), **5-minute** lease. Each ephemeral guest uses a fresh random MAC; `destroy_guest` / reconcile / reaper call `dhcp_release` so addresses return immediately. Without release, a small pool fills within one lease lifetime under churn (`no address available` → guest DNS failure → poweroff loop). Ops recovery: `sudo ci-runnerctl flush-dhcp`.
+- **GitHub stale cleanup:** `delete_stale_github_runners` only removes **offline** registrations whose libvirt domain is **not running**. Deleting while the guest is still booting (status offline until ListenerConnect) caused `registration has been deleted` → immediate poweroff churn.
 - **DNS:** guest uses DHCP → libvirt dnsmasq on the gateway (`192.168.67.1`). That dnsmasq serves only `services.ciRunner.internalDnsHosts` as static records and forwards all other names to public resolvers (`1.1.1.1` / `8.8.8.8`). Guests do **not** use LAN AdGuard or the router resolver.
 - **FORWARD:** deny guest → RFC1918; allow Internet HTTPS via NAT; optional `internalAllowTcp`
 - **INPUT on `virbr-ci`:** DHCP + DNS to the gateway only; optional `hostAllowTcp`; reject SSH, AdGuard UI, and all other host services
@@ -578,17 +580,16 @@ Textfile metrics (`/var/lib/node_exporter_textfile/ci_runner_freshness.prom`):
 
 ## Build / install base image
 
-```bash
-nix build /home/toka/nixosconfig#ci-runner-guest-image -L
-sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2
-# optional GitHub regression (separate harness repo; not the production App):
-# sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 \
-#   --github-repo tomuradjosip/nixos-ci-runner-validation
-sudo ci-runnerctl install-base result/ci-runner-base.qcow2
-sudo ci-runnerctl recycle-idle
-```
+`sudo ci-runnerctl build-hint` prints the full refresh sequence (flake update → build →
+validate → install-base → recycle-idle → nixos-rebuild → verify).
 
-Or: `sudo ci-runnerctl build-hint` prints the same sequence.
+`nix flake update nixpkgs-unstable` only advances that one flake input. In this repo it
+feeds **guest `github-runner` + `podman-compose`** (and the host freshness baked-version
+label). It does **not** upgrade host `nixpkgs` / guest OS `nixpkgs-guest`.
+
+```bash
+sudo ci-runnerctl build-hint   # canonical command list
+```
 
 ### Maintenance lifecycle
 

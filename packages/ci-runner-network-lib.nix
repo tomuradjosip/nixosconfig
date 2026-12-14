@@ -62,4 +62,26 @@ rec {
       iptables -A ci-runner-in -d ${gatewayAddress} -p udp --dport 53 -j ACCEPT
       iptables -A ci-runner-in -d ${gatewayAddress} -p tcp --dport 53 -j ACCEPT
     '';
+
+  # libvirt <dhcp><range> with optional lease lifetime (since libvirt 6.3).
+  # Short leases matter: each ephemeral guest uses a fresh MAC; destroy must
+  # also dhcp_release, but expiry is the backstop if release races or fails.
+  renderDhcpRangeXml =
+    {
+      start,
+      end,
+      leaseExpiry ? null,
+      leaseUnit ? "minutes",
+    }:
+    let
+      leaseXml =
+        if leaseExpiry == null then
+          ""
+        else
+          "\n          <lease expiry='${toString leaseExpiry}' unit='${leaseUnit}'/>";
+    in
+    ''
+            <range start='${start}' end='${end}'>${leaseXml}
+            </range>
+    '';
 }

@@ -151,5 +151,35 @@ class TestFirewallRendering(unittest.TestCase):
         self.assertNotIn("192.168.10.7", rules)
 
 
+class TestDhcpRangeRendering(unittest.TestCase):
+    def test_range_without_lease(self):
+        xml = _eval_lib(
+            '''
+            net.renderDhcpRangeXml {
+              start = "192.168.67.10";
+              end = "192.168.67.50";
+            }
+            '''
+        )
+        self.assertIn("start='192.168.67.10'", xml)
+        self.assertIn("end='192.168.67.50'", xml)
+        self.assertNotIn("<lease", xml)
+
+    def test_range_with_short_lease(self):
+        xml = _eval_lib(
+            '''
+            net.renderDhcpRangeXml {
+              start = "192.168.67.10";
+              end = "192.168.67.250";
+              leaseExpiry = 5;
+              leaseUnit = "minutes";
+            }
+            '''
+        )
+        self.assertIn("start='192.168.67.10'", xml)
+        self.assertIn("end='192.168.67.250'", xml)
+        self.assertIn("<lease expiry='5' unit='minutes'/>", xml)
+
+
 if __name__ == "__main__":
     unittest.main()

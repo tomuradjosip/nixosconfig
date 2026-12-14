@@ -300,6 +300,79 @@ guest_count() {
   list_ci_domains | grep -c . || true
 }
 
+guest_macs() {
+  # Print lowercase MAC addresses attached to a domain (one per line).
+  local name="$1"
+  virsh dumpxml "$name" 2>/dev/null \
+    | sed -n "s/.*mac address='\([^']*\)'.*/\1/p" \
+    | tr 'A-F' 'a-f'
+}
+
+release_dhcp_lease() {
+  # Tell libvirt dnsmasq to drop a lease so the IP returns to the pool immediately.
+  # Ephemeral guests use a fresh random MAC each provision; without this, churn
+  # fills the DHCP range within ~1 lease lifetime.
+  local ip="$1" mac="$2"
+  [[ -n "$ip" && -n "$mac" ]] || return 0
+  if command -v dhcp_release >/dev/null 2>&1; then
+    dhcp_release "$BRIDGE" "$ip" "$mac" 2>/dev/null \
+      && log "released DHCP lease $ip ($mac) on $BRIDGE" \
+      || log "dhcp_release failed for $ip ($mac) on $BRIDGE"
+  else
+    log "dhcp_release not on PATH; lease $ip ($mac) will expire naturally"
+  fi
+}
+
+release_guest_dhcp() {
+  local name="$1"
+  local mac ip
+  # Capture MACs before destroy/undefine removes the domain XML.
+  local macs
+  macs=$(guest_macs "$name" || true)
+  [[ -n "$macs" ]] || return 0
+  while read -r mac; do
+    [[ -n "$mac" ]] || continue
+    # Match lease rows for this MAC (virsh net-dhcp-leases columns vary slightly).
+    while read -r ip; do
+      [[ -n "$ip" ]] || continue
+      release_dhcp_lease "$ip" "$mac"
+    done < <(virsh net-dhcp-leases "$NETWORK" 2>/dev/null \
+      | awk -v m="$mac" 'BEGIN{IGNORECASE=1} $0 ~ m && /ipv4/ {
+          for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) {
+            split($i, a, "/"); print a[1]; break
+          }
+        }')
+  done <<<"$macs"
+}
+
+flush_orphan_dhcp_leases() {
+  # Release leases whose MACs do not belong to any current libvirt domain.
+  # Backstop for guests that powered off / crashed before destroy_guest ran.
+  local mac ip domain_macs=""
+  local d
+  for d in $(virsh list --all --name 2>/dev/null); do
+    [[ -n "$d" ]] || continue
+    domain_macs+=$(guest_macs "$d" | tr '\n' ' ')
+    domain_macs+=" "
+  done
+  domain_macs=$(echo "$domain_macs" | tr 'A-F' 'a-f')
+  virsh net-dhcp-leases "$NETWORK" 2>/dev/null \
+    | awk 'BEGIN{IGNORECASE=1} /ipv4/ {
+        mac=""; ip="";
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) mac=$i;
+          if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) { split($i, a, "/"); ip=a[1]; }
+        }
+        if (mac != "" && ip != "") print mac, ip;
+      }' \
+    | while read -r mac ip; do
+        [[ -n "$mac" && -n "$ip" ]] || continue
+        if [[ " $domain_macs " != *" $mac "* ]]; then
+          release_dhcp_lease "$ip" "$mac"
+        fi
+      done
+}
+
 destroy_guest() {
   local name="$1"
   if ! is_managed_domain "$name"; then
@@ -307,6 +380,7 @@ destroy_guest() {
     return 2
   fi
   log "destroying guest $name"
+  release_guest_dhcp "$name" || true
   virsh destroy "$name" 2>/dev/null || true
   virsh undefine "$name" --remove-all-storage 2>/dev/null \
     || virsh undefine "$name" 2>/dev/null \
@@ -346,6 +420,8 @@ reap_orphans() {
       fi
     done
   done
+  # Drop leases left by guests that vanished without destroy_guest (crash, manual virsh).
+  flush_orphan_dhcp_leases || true
   local f base
   if [[ -d "$DATA_DIR/overlays" ]]; then
     for id in $(pool_ids); do
@@ -665,6 +741,11 @@ github_check() {
 }
 
 delete_stale_github_runners() {
+  # Remove GitHub registrations left behind after a guest is gone.
+  # CRITICAL: never delete while a libvirt domain with that name is still
+  # *running*. Newly registered runners are offline until ListenerConnect;
+  # deleting them in that window causes "registration has been deleted" →
+  # guest poweroff → provision churn.
   if [[ "$GH_ENABLE" != "1" ]]; then
     return 0
   fi
@@ -674,21 +755,28 @@ delete_stale_github_runners() {
   echo "$runners" | jq -r --arg p "$PREFIX" \
     '.[]? | select(.name|startswith($p)) | "\(.id) \(.name) \(.status)"' \
     | while read -r id name status; do
-        if [[ "$status" == "offline" ]]; then
-          log "deleting stale GitHub runner $name ($id)"
-          # Prefer App DELETE when installed on the repo; else gh (harness targeting).
-          local inst_token
-          if inst_token=$(get_installation_token 2>/dev/null); then
-            curl -fsS -X DELETE \
-              -H "Authorization: Bearer $inst_token" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/actions/runners/$id" \
-              >/dev/null 2>&1 && continue
-          fi
-          gh_api_as_invoker -X DELETE "/repos/${GH_OWNER}/${GH_REPO}/actions/runners/$id" \
-            >/dev/null 2>&1 || true
+        if [[ "$status" != "offline" ]]; then
+          continue
         fi
+        local domstate
+        domstate=$(virsh domstate "$name" 2>/dev/null | tr -d '[:space:]' || echo missing)
+        if [[ "$domstate" == "running" ]]; then
+          log "keeping offline GitHub runner $name ($id): domain still running (likely registering)"
+          continue
+        fi
+        log "deleting stale GitHub runner $name ($id) domstate=$domstate"
+        # Prefer App DELETE when installed on the repo; else gh (harness targeting).
+        local inst_token
+        if inst_token=$(get_installation_token 2>/dev/null); then
+          curl -fsS -X DELETE \
+            -H "Authorization: Bearer $inst_token" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/actions/runners/$id" \
+            >/dev/null 2>&1 && continue
+        fi
+        gh_api_as_invoker -X DELETE "/repos/${GH_OWNER}/${GH_REPO}/actions/runners/$id" \
+          >/dev/null 2>&1 || true
       done
 }
 
@@ -1055,6 +1143,7 @@ provision_one() {
 reconcile() {
   log "reconcile start host_max=$HOST_MAX_GUESTS pools=$(pool_ids | tr '\n' ',')"
   ensure_dirs
+  flush_orphan_dhcp_leases || true
   local plan destroy_list name to_prov id i
   plan=$(plan_pool)
   log "host: total=$(echo "$plan" | jq -r '.host_total') max=$(echo "$plan" | jq -r '.host_max') saturated=$(echo "$plan" | jq -r '.host_saturated')"
@@ -1521,11 +1610,44 @@ case "$cmd" in
     with_lock recycle_idle "${2:-}"
     ;;
   build-hint)
-    echo "Build with: nix build /home/toka/nixosconfig#ci-runner-guest-image -L"
-    echo "Then: sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2"
-    echo "      sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 --pool agent"
-    echo "Then: sudo ci-runnerctl install-base result/ci-runner-base.qcow2"
-    echo "Then: sudo ci-runnerctl recycle-idle"
+    cat <<'EOF'
+# Full guest-base refresh when `ci-runnerctl freshness` / Grafana says update available.
+# Scope of `nix flake update nixpkgs-unstable`:
+#   - Advances ONLY the nixpkgs-unstable flake input (not host nixpkgs / nixpkgs-guest).
+#   - In this flake that input is used for guest github-runner + podman-compose only
+#     (plus the host freshness "baked version" string). The rest of NixOS is unchanged.
+
+cd /home/toka/nixosconfig
+
+# 0) Optional: see baked vs latest
+sudo ci-runnerctl freshness
+
+# 1) Bump unstable pin (commit flake.lock afterward)
+nix flake update nixpkgs-unstable --impure
+
+# 2) Build disposable guest qcow2
+nix build --impure .#ci-runner-guest-image -L
+
+# 3) Validate without touching production idle pool
+sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2
+sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 --pool agent
+# optional GitHub listen/job smoke:
+# sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 \
+#   --github-repo tomuradjosip/shopforge
+
+# 4) Atomically point current.qcow2 at the new base (busy guests keep old overlays)
+sudo ci-runnerctl install-base result/ci-runner-base.qcow2
+
+# 5) Replace idle production guests from the new base
+sudo ci-runnerctl recycle-idle
+
+# 6) Refresh host package / freshness baked-version metric
+sudo nixos-rebuild switch --impure --flake /home/toka/nixosconfig#server
+
+# 7) Confirm
+sudo ci-runnerctl status
+sudo ci-runnerctl freshness
+EOF
     ;;
   reap)
     with_lock reap_orphans soft
@@ -1567,6 +1689,11 @@ case "$cmd" in
     # Production only; never touches candidate prefixes.
     with_lock reap_orphans boot
     ;;
+  flush-dhcp)
+    # Ops recovery: release every ci-net lease whose MAC is not a live domain.
+    with_lock flush_orphan_dhcp_leases
+    virsh net-dhcp-leases "$NETWORK" 2>/dev/null || true
+    ;;
   metrics)
     with_lock plan_pool >/dev/null
     write_metrics
@@ -1591,6 +1718,7 @@ usage: ci-runnerctl <command>
   validate-candidate <qcow2> [--pool ID] [--timeout N] [--github-repo OWNER/REPO] [--probe-url URL]... [--allow-capacity-overcommit]
   destroy <domain>
   destroy-all
+  flush-dhcp
   metrics
   freshness
 EOF

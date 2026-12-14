@@ -3,11 +3,11 @@
     "aliases": {
       "flake": false,
       "locked": {
-        "lastModified": 1791331927,
-        "narHash": "sha256-rrbPOFSgSPUTEIxRJbBuf6S8GpEf5SuV0SuW+TvpM8w=",
+        "lastModified": 1795524391,
+        "narHash": "sha256-xRmBc9OZtKo1OekRiWWmU3KN0k3KHy+Ug9lbRxuHeoI=",
         "owner": "tomuradjosip",
         "repo": "aliases",
-        "rev": "288a7fd8e96a80fa5d407ea5b741734c8d71ec02",
+        "rev": "f83775fb58e47dc383b0bb83f92979e5bf6184ae",
         "type": "github"
       },
       "original": {
@@ -65,11 +65,11 @@
     },
     "nixpkgs-unstable": {
       "locked": {
-        "lastModified": 1786106723,
-        "narHash": "sha256-zDSUbpoeo/9ZmD2+wXnzxoo1+uhL8vxc0b8yuYMKYq0=",
+        "lastModified": 1796840808,
+        "narHash": "sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y=",
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "f13ff45afd1bb73e640eaa08a7066dbed07e3238",
+        "rev": "a349d4b3ce421fa2a68b233bf13609665ebf0884",
         "type": "github"
       },
       "original": {

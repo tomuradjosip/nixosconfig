@@ -25,8 +25,12 @@ let
       </forward>
     ${netLib.renderDnsXml cfg.internalDnsHosts}  <ip address='${gw}' netmask='255.255.255.0'>
         <dhcp>
-          <range start='${cfg.dhcpRangeStart}' end='${cfg.dhcpRangeEnd}'/>
-        </dhcp>
+    ${netLib.renderDhcpRangeXml {
+        start = cfg.dhcpRangeStart;
+        end = cfg.dhcpRangeEnd;
+        leaseExpiry = cfg.dhcpLeaseExpiry;
+        leaseUnit = cfg.dhcpLeaseUnit;
+      }}      </dhcp>
       </ip>
     </network>
   '';

@@ -135,11 +135,32 @@ in
     dhcpRangeStart = lib.mkOption {
       type = lib.types.str;
       default = "192.168.67.10";
+      description = "First address of the ci-net DHCP pool (inclusive).";
     };
 
     dhcpRangeEnd = lib.mkOption {
       type = lib.types.str;
-      default = "192.168.67.50";
+      # Wide pool: each ephemeral guest uses a random MAC; leases outlive the VM
+      # unless destroy_guest dhcp_releases. 10–250 ≈ 241 addresses on a /24.
+      default = "192.168.67.250";
+      description = "Last address of the ci-net DHCP pool (inclusive).";
+    };
+
+    dhcpLeaseExpiry = lib.mkOption {
+      type = lib.types.ints.positive;
+      # libvirt minimum is 2 minutes; 5m is the backstop if dhcp_release is missed.
+      default = 5;
+      description = "DHCP lease lifetime (see dhcpLeaseUnit) for ephemeral guest MACs.";
+    };
+
+    dhcpLeaseUnit = lib.mkOption {
+      type = lib.types.enum [
+        "seconds"
+        "minutes"
+        "hours"
+      ];
+      default = "minutes";
+      description = "Unit for dhcpLeaseExpiry (libvirt network XML lease/@unit).";
     };
 
     hostMaxGuests = lib.mkOption {

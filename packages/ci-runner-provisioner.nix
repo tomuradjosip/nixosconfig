@@ -108,6 +108,8 @@ let
     pkgs.iproute2
     pkgs.systemd
     pkgs.gh
+    # dhcp_release: purge libvirt dnsmasq leases for destroyed ephemeral MACs
+    pkgs.dnsmasq
   ];
 
   provisioner = pkgs.runCommand "ci-runnerctl" { } ''

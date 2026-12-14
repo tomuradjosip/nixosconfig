@@ -18,7 +18,7 @@ Consuming workflows target exactly one label. A job with `runs-on: nixos-ephemer
 ```text
 trusted NixOS host (provisioner / GitHub App key / libvirt)
         |
-        | systemd reconcile (30s) + reaper  — flock(provision.lock)
+        | systemd reconcile (30s) + soft-reap (hourly OnCalendar) — flock(provision.lock)
         | multi-pool planner under hostMaxGuests + CI reserved slots
         v
 immutable base qcow2  +  per-guest COW overlay  +  throwaway seed ISO
@@ -132,7 +132,7 @@ services.ciRunner = {
 - `ci-runner-reaper-soft.service` (periodic: `reap`, never kills running guests)
 - `ci-runner-provisioner.service` (+ timer every **30s**)
 - `ci-runner-freshness.service` (+ timer, every 12h)
-- timers: `ci-runner-reaper.timer`, `ci-runner-provisioner.timer`, `ci-runner-freshness.timer`
+- timers: `ci-runner-reaper.timer` (`OnCalendar=hourly` + `OnBootSec=15m`; avoid bare `OnUnitActiveSec` — that wedged `active (elapsed)` on long uptime), `ci-runner-provisioner.timer` (30s), `ci-runner-freshness.timer` (12h)
 
 **Storage:** `/data/ci/{base,overlays,seeds,state,logs}`
 

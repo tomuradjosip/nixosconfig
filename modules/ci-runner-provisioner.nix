@@ -94,12 +94,17 @@ in
       };
     };
 
+    # Soft-reap is a low-urgency janitor (orphans / shut-off leftovers). Do NOT use
+    # OnUnitActiveSec alone on a long-uptime host: after a mid-boot timer restart,
+    # last-activation+interval can already be in the past → timer stays
+    # active (elapsed) forever (seen 2026-08 → 2026-12). OnCalendar + Persistent
+    # survives rebuilds; hourly is enough given reconcile already cleans destroys.
     systemd.timers.ci-runner-reaper = {
       description = "Periodically soft-reap stale CI runner resources";
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        OnBootSec = "5m";
-        OnUnitActiveSec = "5m";
+        OnBootSec = "15m";
+        OnCalendar = "hourly";
         Persistent = true;
         Unit = "ci-runner-reaper-soft.service";
       };

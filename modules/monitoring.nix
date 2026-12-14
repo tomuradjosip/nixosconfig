@@ -100,7 +100,7 @@ in
       "hwmon" # Hardware sensors (temps, fans, voltages) — needs boot.kernelModules above
       "systemd" # Systemd unit states
       "ethtool" # NIC stats (speed, errors)
-      "ntp" # NTP daemon time-sync health
+      # timex (default) covers sync/offset for timesyncd; ntp collector needs a local :123 server
       "textfile" # Custom .prom files (e.g. public IP from fetch-public-ip.service)
     ];
     extraFlags = [
@@ -116,14 +116,16 @@ in
     configFile = blackboxConfig;
   };
 
-  # Fetch public IP every 5s (round-robin across 6 services), write to node exporter textfile dir
+  # Fetch public IP every 2m (fallback across providers), write to node exporter textfile dir.
   systemd.services.fetch-public-ip = {
     description = "Fetch public IP and expose via node exporter textfile collector";
+    wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
     serviceConfig = {
       Type = "simple";
       Restart = "always";
+      RestartSec = "10s";
       StateDirectory = "node_exporter_textfile";
     };
     path = [

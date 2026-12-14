@@ -892,6 +892,26 @@ write_metrics() {
     echo '# TYPE runner_host_saturated gauge'
     echo "runner_host_saturated $host_sat"
 
+    # HELP/TYPE once per metric name (Prometheus textfile forbids repeats across pools).
+    echo '# HELP runner_pool_idle Healthy online idle runners (pool label).'
+    echo '# TYPE runner_pool_idle gauge'
+    echo '# HELP runner_pool_busy Healthy online busy runners (pool label).'
+    echo '# TYPE runner_pool_busy gauge'
+    echo '# HELP runner_pool_provisioning Guests still registering (pool label).'
+    echo '# TYPE runner_pool_provisioning gauge'
+    echo '# HELP runner_pool_uncertain Unclassifiable running guests (pool label).'
+    echo '# TYPE runner_pool_uncertain gauge'
+    echo '# HELP runner_pool_total Managed guests counting toward pool max (pool label).'
+    echo '# TYPE runner_pool_total gauge'
+    echo '# HELP runner_pool_max_guests Per-pool hard cap.'
+    echo '# TYPE runner_pool_max_guests gauge'
+    echo '# HELP runner_pool_desired_idle Per-pool desired idle capacity.'
+    echo '# TYPE runner_pool_desired_idle gauge'
+    echo '# HELP runner_pool_saturated 1 when pool idle==0 and total>=max.'
+    echo '# TYPE runner_pool_saturated gauge'
+    echo '# HELP runner_pool_github_ok 1 if last plan reached GitHub for this pool.'
+    echo '# TYPE runner_pool_github_ok gauge'
+
     local id idle busy provisioning uncertain total saturated github_ok desired maxg
     for id in $(pool_ids); do
       idle=$(echo "$plan" | jq -r --arg id "$id" '.pools[$id].counts.idle // 0')
@@ -903,32 +923,14 @@ write_metrics() {
       github_ok=$(echo "$plan" | jq -r --arg id "$id" 'if .pools[$id].github_ok then 1 else 0 end')
       desired=$(echo "$plan" | jq -r --arg id "$id" '.pools[$id].desired_idle // 0')
       maxg=$(echo "$plan" | jq -r --arg id "$id" '.pools[$id].max_guests // 0')
-      echo "# HELP runner_pool_idle Healthy online idle runners (pool label)."
-      echo "# TYPE runner_pool_idle gauge"
       echo "runner_pool_idle{pool=\"$id\"} $idle"
-      echo "# HELP runner_pool_busy Healthy online busy runners (pool label)."
-      echo "# TYPE runner_pool_busy gauge"
       echo "runner_pool_busy{pool=\"$id\"} $busy"
-      echo "# HELP runner_pool_provisioning Guests still registering (pool label)."
-      echo "# TYPE runner_pool_provisioning gauge"
       echo "runner_pool_provisioning{pool=\"$id\"} $provisioning"
-      echo "# HELP runner_pool_uncertain Unclassifiable running guests (pool label)."
-      echo "# TYPE runner_pool_uncertain gauge"
       echo "runner_pool_uncertain{pool=\"$id\"} $uncertain"
-      echo "# HELP runner_pool_total Managed guests counting toward pool max (pool label)."
-      echo "# TYPE runner_pool_total gauge"
       echo "runner_pool_total{pool=\"$id\"} $total"
-      echo "# HELP runner_pool_max_guests Per-pool hard cap."
-      echo "# TYPE runner_pool_max_guests gauge"
       echo "runner_pool_max_guests{pool=\"$id\"} $maxg"
-      echo "# HELP runner_pool_desired_idle Per-pool desired idle capacity."
-      echo "# TYPE runner_pool_desired_idle gauge"
       echo "runner_pool_desired_idle{pool=\"$id\"} $desired"
-      echo "# HELP runner_pool_saturated 1 when pool idle==0 and total>=max."
-      echo "# TYPE runner_pool_saturated gauge"
       echo "runner_pool_saturated{pool=\"$id\"} $saturated"
-      echo "# HELP runner_pool_github_ok 1 if last plan reached GitHub for this pool."
-      echo "# TYPE runner_pool_github_ok gauge"
       echo "runner_pool_github_ok{pool=\"$id\"} $github_ok"
     done
 

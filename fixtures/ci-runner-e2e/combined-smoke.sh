@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Combined Podman + Node HTTP + Playwright Chromium workload for candidate validation.
-# Representative of Shopforge TASK-013 platform needs (not the Shopforge app itself).
+# Representative of consuming-app platform needs (Podman + Node HTTP + Playwright), not an app under test.
 # No Python dependency.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"

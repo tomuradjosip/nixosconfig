@@ -1635,7 +1635,7 @@ sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2
 sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 --pool agent
 # optional GitHub listen/job smoke:
 # sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 \
-#   --github-repo tomuradjosip/shopforge
+#   --github-repo OWNER/REPO
 
 # 4) Atomically point current.qcow2 at the new base (busy guests keep old overlays)
 sudo ci-runnerctl install-base result/ci-runner-base.qcow2

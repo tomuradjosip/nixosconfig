@@ -2,7 +2,7 @@
 
 Validation of the disposable GitHub Actions runner platform (see
 **[CI runner platform](ci-runner.md)** for architecture). Performed on the live host on
-**2026-08-09**. Repository under test: `tomuradjosip/shopforge`.
+**2026-08-09**. Repository under test: the secrets-configured consuming app repo.
 
 > **2026-08-09 reconciliation:** the guest was upgraded to supported stable **NixOS 26.05**,
 > generic downloaded-binary compatibility (`nix-ld`) was added, runner freshness monitoring
@@ -170,7 +170,7 @@ Reconciled the platform after the initial validation. Architecture unchanged; fi
 ### Generic Node compatibility — real disposable GitHub Actions run
 Run on a dedicated private repo
 [`tomuradjosip/nixos-ci-runner-validation`](https://github.com/tomuradjosip/nixos-ci-runner-validation)
-(shopforge was **not** used or modified), served by an ephemeral runner booted from the 26.05
+(the consuming app repo was **not** used or modified), served by an ephemeral runner booted from the 26.05
 candidate image (job `nixos-node-validation`, result **Succeeded**). This repo is
 **intentionally retained** as a reusable Node-compatibility regression harness — see
 [Validating a candidate image](ci-runner.md#validating-a-candidate-image-regression-harness)
@@ -315,15 +315,15 @@ recorded (still valid):
 
 ## Elastic pool end-to-end validation
 
-**Date/time:** 2026-08-09 ~16:42–16:48 UTC (host CEST 18:42–18:48)  
-**Validation repository:** [`tomuradjosip/nixos-ci-runner-validation`](https://github.com/tomuradjosip/nixos-ci-runner-validation)  
-**Workflow / run:** `pool-concurrency.yml` / [run 31324469650](https://github.com/tomuradjosip/nixos-ci-runner-validation/actions/runs/31324469650)  
-**Harness commit:** `a403109` (after fixing a missing `hostname(1)` abort under `set -e`)  
+**Date/time:** 2026-08-09 ~16:42–16:48 UTC (host CEST 18:42–18:48)
+**Validation repository:** [`tomuradjosip/nixos-ci-runner-validation`](https://github.com/tomuradjosip/nixos-ci-runner-validation)
+**Workflow / run:** `pool-concurrency.yml` / [run 31324469650](https://github.com/tomuradjosip/nixos-ci-runner-validation/actions/runs/31324469650)
+**Harness commit:** `a403109` (after fixing a missing `hostname(1)` abort under `set -e`)
 **Live config during test:** `desiredIdleCapacity=1`, `maxGuests=3`, temporary
-`secrets.ciRunner.githubRepo = "nixos-ci-runner-validation"` (consuming app repo not used).  
+`secrets.ciRunner.githubRepo = "nixos-ci-runner-validation"` (consuming app repo not used).
 **Base ID:** `75978281162b0394` (`ci-runner-base-20260809170658.qcow2`)
 
-The GitHub App installation remains shopforge-only (UI/API cannot expand it from this host).
+The GitHub App installation remained limited to the consuming app repo (UI/API cannot expand it from this host).
 For the harness window the provisioner used **App-first, `gh`/`runuser` fallback** for
 runner list + registration-token so systemd reconcile could observe the validation repo.
 
@@ -407,7 +407,7 @@ overlay/seed: only that spare remains
 GitHub runners: only that spare online
 ```
 
-Metrics: `idle=1 busy=0 total=1 saturated=0 github_ok=1`.  
+Metrics: `idle=1 busy=0 total=1 saturated=0 github_ok=1`.
 `max_total_seen=3`, `fourth_guest_seen=false` over the full timeline.
 
 ### Candidate-validation regression (same session)
@@ -460,7 +460,7 @@ guest: ci-ephemeral-20260809184809-305
 
 ## Internal Verdaccio HTTPS allowlist (2026-08-09)
 
-**Date/time:** 2026-08-09 ~19:12–19:25 CEST  
+**Date/time:** 2026-08-09 ~19:12–19:25 CEST
 **Goal:** make `https://verdaccio.iktstudio.com/` reachable from disposable CI guests with
 normal TLS verification, without broad LAN or internal DNS access.
 
@@ -553,7 +553,7 @@ dependency reachable from disposable CI runners without weakening general LAN is
 
 ## Guest Podman + Playwright platform extension (TASK-013 prep)
 
-**Date:** 2026-08-09  
+**Date:** 2026-08-09
 **Branch/commit (historical):** `runner-upgrade` @ `0889c5d` (“runner upgrade”) — committed on
 the branch; **not** deployed to production `current.qcow2`.
 
@@ -565,7 +565,7 @@ the branch; **not** deployed to production `current.qcow2`.
 > Current cleanup acceptance (validated while uncommitted, later committed as `3fbd854`) is in
 > **[Final cleanup pass (2026-08-10)](#final-cleanup-pass-2026-08-10--historical-now-committed)**.
 
-Extends the **disposable guest only** so Shopforge browser E2E can run:
+Extends the **disposable guest only** so consuming-app browser E2E can run:
 
 ```text
 Playwright Chromium → Node storefronts → Medusa → PostgreSQL + Redis (Podman Compose)
@@ -848,8 +848,8 @@ Changed files in the PR are the full set of modified/added paths on the branch (
 ### Remaining optional / post-merge actions
 
 1. Optionally `recycle-idle ci` so the CI spare also uses the new base (agent already recycled).
-2. Optional one-job GitHub smoke on `nixos-ephemeral-agent` running `fixtures/ci-runner-e2e/cursor-cli-smoke.sh` (no Shopforge agent autonomy; requires a workflow in a repo that registers agent runners).
-3. Shopforge Developer/Reviewer workflows remain **out of scope**.
+2. Optional one-job GitHub smoke on `nixos-ephemeral-agent` running `fixtures/ci-runner-e2e/cursor-cli-smoke.sh` (install/help only; no autonomous agent; requires a workflow in a repo that registers agent runners).
+3. Consuming-repo Developer/Reviewer agent workflows remain **out of scope**.
 4. Review and merge draft PR #2 when ready.
 
 ### Capacity-guard correction (same branch, post-review)

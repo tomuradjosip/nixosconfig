@@ -6,8 +6,8 @@ The platform runs **two independently labelled pools** that share one physical-h
 
 | Pool | Label | Domain prefix | Purpose |
 |------|-------|---------------|---------|
-| CI | `nixos-ephemeral-ci` | `ci-ephemeral-*` | PR/push CI (Shopforge and validation harness) |
-| Agent | `nixos-ephemeral-agent` | `agent-ephemeral-*` | Long-running Shopforge Developer / Reviewer agents |
+| CI | `nixos-ephemeral-ci` | `ci-ephemeral-*` | PR/push CI for the configured repo (and optional validation harness) |
+| Agent | `nixos-ephemeral-agent` | `agent-ephemeral-*` | Long-running coding agents (e.g. Developer / Reviewer) for the configured repo |
 
 Consuming workflows target exactly one label. A job with `runs-on: nixos-ephemeral-ci` cannot land on an agent guest, and vice versa.
 
@@ -35,16 +35,16 @@ reconciler restores each pool's desiredIdleCapacity (subject to per-pool max
 and the shared host ceiling; CI provisions before agent under contention)
 ```
 
-Shopforge remote-agent flow (application workflows are out of scope here):
+Example remote-agent flow (application workflows live in the consuming repo; out of scope here):
 
 ```text
 phone / workflow_dispatch
         ↓
-Developer on nixos-ephemeral-agent  →  branch + draft PR  →  agent guest gone
+Developer agent on nixos-ephemeral-agent  →  branch + draft PR  →  agent guest gone
         ↓
 PR CI on nixos-ephemeral-ci (independent pool; CI reserved slots protect this)
         ↓
-Reviewer on a fresh nixos-ephemeral-agent guest  →  gone
+Reviewer agent on a fresh nixos-ephemeral-agent guest  →  gone
 ```
 
 ## Trust boundaries
@@ -356,7 +356,7 @@ picks up a job.
 # PR / push CI
 runs-on: [self-hosted, Linux, X64, nixos-ephemeral-ci]
 
-# Shopforge Developer / Reviewer agents (workflows not in this repo)
+# Coding agents (Developer / Reviewer workflows live in the consuming repo)
 runs-on: [self-hosted, Linux, X64, nixos-ephemeral-agent]
 ```
 
@@ -517,7 +517,7 @@ Contract:
 Supported model:
 
 ```text
-Shopforge @playwright/test
+consuming app @playwright/test
   → playwright install chromium          # NOT --with-deps
   → Playwright-managed Chromium binary
   → nix-ld + guest shared libraries

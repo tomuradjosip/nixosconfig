@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
-# Failure-path Compose cleanup proof for disposable CI guests.
-#
-# Exercises the same EXIT-trap model as podman-smoke.sh / combined-smoke.sh:
-# project-scoped `down -v` must run even when the workload exits before the
-# explicit successful teardown proof (including when `up -d --wait` itself fails
-# after creating project resources).
-#
-# Expected: this script exits 0 only when intentional failures were observed
-# AND project containers + named volumes were removed by EXIT cleanup.
-# Project-scoped teardown only (never a global Podman prune).
+# Failure-path Podman EXIT cleanup proof. Usage: bash fixtures/ci-runner-e2e/podman-failure-cleanup-smoke.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"

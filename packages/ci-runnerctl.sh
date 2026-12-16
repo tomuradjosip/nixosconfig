@@ -1,6 +1,5 @@
 #!@bash@
-# ci-runnerctl — host control plane for the ephemeral GitHub Actions runner pool.
-# Placeholders of the form @name@ are substituted by packages/ci-runner-provisioner.nix.
+# ci-runnerctl — host control plane (@name@ substituted by ci-runner-provisioner.nix).
 set -euo pipefail
 
 DATA_DIR=@dataDir@
@@ -16,7 +15,6 @@ HOST_MAX_GUESTS=@hostMaxGuests@
 MEM=@guestMemoryMiB@
 VCPUS=@guestVcpus@
 LAN_PROBE=@lanProbeTarget@
-# Space-separated default probe URLs from services.ciRunner.validationUrls
 VALIDATION_URLS=@validationUrls@
 GH_ENABLE=@githubEnable@
 GH_OWNER=@githubOwner@
@@ -44,8 +42,6 @@ GH_APP_TOKEN_BIN=@ghAppTokenBin@
 export PATH=@path@:$PATH
 
 log() { echo "ci-runnerctl: $*" >&2; logger -t ci-runnerctl "$*" 2>/dev/null || true; }
-
-# --- Multi-pool helpers ---------------------------------------------------
 
 pool_ids() {
   jq -r '.pools[].id' "$POOLS_JSON"
@@ -112,12 +108,11 @@ list_all_candidate_domains() {
 }
 
 domain_names_json() {
-  # Emit JSON array of {name} objects from newline-separated domain names on stdin.
   jq -Rnc '[inputs | select(length>0) | {name: .}]'
 }
 
 admit_production_or_refuse() {
-  # Final host/pool capacity guard before creating a production guest. Must run under flock.
+  # Must run under flock.
   local pool_id="$1"
   local pfx maxg domains snap decision reason
   pfx=$(pool_field "$pool_id" prefix)
@@ -150,7 +145,7 @@ admit_production_or_refuse() {
 }
 
 admit_candidate_or_refuse() {
-  # Physical safety guard before starting a candidate. Must run under flock.
+  # Must run under flock.
   local allow_overcommit="${1:-0}"
   local domains snap decision reason
   domains=$( {
@@ -242,7 +237,6 @@ clear_guest_state() {
 }
 
 write_status() {
-  # Aggregate summary for operators / legacy consumers. Per-guest truth lives in guests/*.env.
   local state="$1"
   shift
   {
@@ -269,7 +263,6 @@ resolve_base() {
 }
 
 base_sha256() {
-  # Prefer a sidecar hash written by install-base (avoids hashing ~800MB on every provision).
   local path="$1"
   if [[ -f "${path}.sha256" ]]; then
     awk '{print $1}' "${path}.sha256"
@@ -279,7 +272,6 @@ base_sha256() {
 }
 
 base_identity() {
-  # Immutable generation identity for a base qcow2 (path + sha256 prefix).
   local path="$1"
   local sum
   sum=$(base_sha256 "$path")
@@ -309,9 +301,7 @@ guest_macs() {
 }
 
 release_dhcp_lease() {
-  # Tell libvirt dnsmasq to drop a lease so the IP returns to the pool immediately.
-  # Ephemeral guests use a fresh random MAC each provision; without this, churn
-  # fills the DHCP range within ~1 lease lifetime.
+  # Without release, random-MAC churn fills the DHCP pool within one lease lifetime.
   local ip="$1" mac="$2"
   [[ -n "$ip" && -n "$mac" ]] || return 0
   if command -v dhcp_release >/dev/null 2>&1; then
@@ -326,7 +316,6 @@ release_dhcp_lease() {
 release_guest_dhcp() {
   local name="$1"
   local mac ip
-  # Capture MACs before destroy/undefine removes the domain XML.
   local macs
   macs=$(guest_macs "$name" || true)
   [[ -n "$macs" ]] || return 0
@@ -346,8 +335,6 @@ release_guest_dhcp() {
 }
 
 flush_orphan_dhcp_leases() {
-  # Release leases whose MACs do not belong to any current libvirt domain.
-  # Backstop for guests that powered off / crashed before destroy_guest ran.
   local mac ip domain_macs=""
   local d
   for d in $(virsh list --all --name 2>/dev/null); do
@@ -392,9 +379,7 @@ destroy_guest() {
 }
 
 reap_orphans() {
-  # mode=boot → destroy every production guest across all pools (post-reboot / fail-closed)
-  # mode=soft → destroy only non-running production guests + orphan disks
-  # Candidate (*-candidate-*) resources are NEVER touched by production reaping.
+  # boot: all production; soft: non-running only. Never touches *-candidate-*.
   local mode="${1:-soft}"
   log "reaping stale runner resources mode=$mode pools=$(pool_ids | tr '\n' ',')"
   local cleaned=0 d state id pfx
@@ -420,7 +405,6 @@ reap_orphans() {
       fi
     done
   done
-  # Drop leases left by guests that vanished without destroy_guest (crash, manual virsh).
   flush_orphan_dhcp_leases || true
   local f base
   if [[ -d "$DATA_DIR/overlays" ]]; then
@@ -488,7 +472,6 @@ make_seed_iso() {
   local mode="$2"
   local seed_dir="$DATA_DIR/seeds/${name}.dir"
   local seed_iso="$DATA_DIR/seeds/${name}.iso"
-  # Optional 5th arg (dummy) or ignored: space-separated HTTPS probe URLs.
   local probe_urls="${PROBE_URLS_OVERRIDE:-${VALIDATION_URLS:-}}"
   local runner_labels="${RUNNER_LABELS_OVERRIDE:-$LABEL,self-hosted,Linux,X64}"
   mkdir -p "$DATA_DIR/seeds"
@@ -512,7 +495,7 @@ make_seed_iso() {
   } >"$seed_dir/ci-seed.env"
   chmod 0600 "$seed_dir/ci-seed.env"
   xorriso -as mkisofs -V CI_SEED -o "$seed_iso" -J -r "$seed_dir" >/dev/null 2>&1
-  # Drop plaintext token from the seed dir tree; ISO remains until guest destroy.
+  # ISO keeps the token until guest destroy; clear plaintext from the seed dir.
   rm -f "$seed_dir/ci-seed.env"
   echo "$seed_iso"
 }
@@ -523,7 +506,7 @@ create_overlay_from() {
   local overlay="$DATA_DIR/overlays/${name}.qcow2"
   mkdir -p "$DATA_DIR/overlays"
   rm -f "$overlay"
-  # Pin to the immutable resolved base path so current.qcow2 can rotate safely.
+  # Back resolved base path (not current.qcow2 symlink) so install-base can rotate.
   qemu-img create -f qcow2 -b "$backing" -F qcow2 "$overlay" >/dev/null
   echo "$overlay"
 }
@@ -572,8 +555,7 @@ mint_installation_token_raw() {
 }
 
 get_installation_token() {
-  # Cache the installation access token securely on the host. GitHub documents a
-  # 1-hour lifetime; refresh 5 minutes early. Never inject into guests.
+  # Host-only cache; refresh 5m early (tokens last 1h).
   ensure_dirs
   local now exp token
   now=$(date +%s)
@@ -588,7 +570,6 @@ get_installation_token() {
   [[ -n "$token" ]] || return 1
   umask 077
   printf '%s' "$token" >"$TOKEN_CACHE.tmp"
-  # Expire at now+55m (tokens last 1h per GitHub App docs).
   echo $((now + 55 * 60)) >"$TOKEN_CACHE_EXP.tmp"
   mv -f "$TOKEN_CACHE.tmp" "$TOKEN_CACHE"
   mv -f "$TOKEN_CACHE_EXP.tmp" "$TOKEN_CACHE_EXP"
@@ -596,14 +577,9 @@ get_installation_token() {
   printf '%s' "$token"
 }
 
-# Prefer the GitHub App for production repo API calls. When the App installation does
-# not include the target repo (common for the retained validation harness), fall back
-# to the invoking user's authenticated `gh` — same auth path as validate-candidate.
-# Fail-closed behaviour is unchanged: if neither App nor gh can reach the API, callers
-# treat GitHub as unavailable.
+# App first; fall back to authenticated `gh` when the App lacks the target repo.
 gh_api_user() {
-  # Prefer explicit override, then sudo invoker, then a local user with gh auth
-  # (systemd oneshots have neither SUDO_USER nor root gh credentials).
+  # Override → SUDO_USER → first /home/* with gh auth (systemd has neither).
   local user="${CI_RUNNER_GH_USER:-${SUDO_USER:-}}"
   if [[ -z "$user" ]]; then
     local d
@@ -617,10 +593,7 @@ gh_api_user() {
 }
 
 gh_api_as_invoker() {
-  # Usage: gh_api_as_invoker <gh api args...>
-  # Use runuser (util-linux, on our PATH) rather than sudo: systemd oneshots do not
-  # include sudo in PATH, so `sudo -u … gh` silently fails and root's unauthenticated
-  # `gh` then makes GitHub look unavailable (fail-closed, no provisioning).
+  # Prefer runuser: systemd oneshots often lack sudo in PATH.
   local user
   user=$(gh_api_user)
   if [[ -n "$user" ]] && command -v gh >/dev/null 2>&1; then
@@ -673,8 +646,6 @@ fetch_registration_token() {
 }
 
 list_github_runners_json() {
-  # Prints the .runners array JSON, or fails. Uses official
-  # GET /repos/{owner}/{repo}/actions/runners (status + busy fields).
   local owner="$1" repo="$2"
   local inst_token body
   if [[ -f "$GH_KEY" ]]; then
@@ -719,7 +690,6 @@ github_check() {
     echo "WARN: App installation token failed (App may not include $GH_OWNER/$GH_REPO); will try gh fallback for runner list/reg-token"
   fi
   local runners n token
-  # Prefer unified list helper (App then gh fallback) so harness targeting works.
   runners=$(list_github_runners_json "$GH_OWNER" "$GH_REPO") || {
     echo "FAIL: cannot list repo runners via App or gh (App needs repo access, or authenticate gh as admin)"
     return 1
@@ -741,11 +711,7 @@ github_check() {
 }
 
 delete_stale_github_runners() {
-  # Remove GitHub registrations left behind after a guest is gone.
-  # CRITICAL: never delete while a libvirt domain with that name is still
-  # *running*. Newly registered runners are offline until ListenerConnect;
-  # deleting them in that window causes "registration has been deleted" →
-  # guest poweroff → provision churn.
+  # Never DELETE while the domain is still running (offline until ListenerConnect).
   if [[ "$GH_ENABLE" != "1" ]]; then
     return 0
   fi
@@ -765,7 +731,6 @@ delete_stale_github_runners() {
           continue
         fi
         log "deleting stale GitHub runner $name ($id) domstate=$domstate"
-        # Prefer App DELETE when installed on the repo; else gh (harness targeting).
         local inst_token
         if inst_token=$(get_installation_token 2>/dev/null); then
           curl -fsS -X DELETE \
@@ -783,8 +748,6 @@ delete_stale_github_runners() {
 # --- Snapshot + pool plan -------------------------------------------------
 
 collect_domain_snapshot_json() {
-  # Emit JSON array of {name, libvirt_state, created_at} for ALL libvirt domains
-  # (planner filters by prefix). created_at comes from per-guest state when present.
   local d state created arr="["
   local first=1
   for d in $(virsh list --all --name 2>/dev/null); do
@@ -801,7 +764,6 @@ collect_domain_snapshot_json() {
 }
 
 plan_pool() {
-  # Multi-pool host plan. Writes HOST_POOL_FILE and legacy POOL_FILE (ci subset).
   local now domains snap plan id owner repo runners github_ok
   local runners_by_pool='{}' github_ok_by_pool='{}'
   now=$(date +%s)
@@ -851,7 +813,6 @@ plan_pool() {
   plan=$(echo "$snap" | "$POOL_BIN" plan)
   echo "$plan" >"$HOST_POOL_FILE.tmp"
   mv -f "$HOST_POOL_FILE.tmp" "$HOST_POOL_FILE"
-  # Legacy single-pool file: CI subset when present, else first pool.
   if echo "$plan" | jq -e '.pools.ci' >/dev/null 2>&1; then
     echo "$plan" | jq '.pools.ci' >"$POOL_FILE.tmp"
   else
@@ -934,7 +895,6 @@ write_metrics() {
       echo "runner_pool_github_ok{pool=\"$id\"} $github_ok"
     done
 
-    # Backward-compatible unlabelled CI metrics (ci pool, or zeros).
     local ci_idle ci_busy ci_prov ci_unc ci_total ci_sat ci_gh ci_des ci_max
     ci_idle=$(echo "$plan" | jq -r '.pools.ci.counts.idle // 0')
     ci_busy=$(echo "$plan" | jq -r '.pools.ci.counts.busy // 0')
@@ -1008,7 +968,6 @@ check_freshness() {
   nix_fail_file="$STATE_DIR/nix_tip_check_failures"
   nix_fails=0
 
-  # GitHub latest → deadline only (not update_available).
   if json=$(curl -fsS --max-time 20 \
       -H "Accept: application/vnd.github+json" \
       -H "X-GitHub-Api-Version: 2022-11-28" \
@@ -1026,7 +985,6 @@ check_freshness() {
     fi
   fi
 
-  # nixpkgs-unstable tip → actionable update_available (silent on query failure).
   if nix_tip=$(timeout 240 nix eval --raw --impure \
       'github:NixOS/nixpkgs/nixos-unstable#github-runner.version' 2>/dev/null); then
     nix_tip=$(printf '%s' "$nix_tip" | tr -d '[:space:]')
@@ -1117,8 +1075,6 @@ provision_one() {
   [[ -f "$base_path" ]] || { log "base image not found: $base_path"; return 1; }
 
   local name_prefix="${name_prefix_override:-$pfx}"
-  # Production prefix: enforce per-pool max + hostMaxGuests + physical ceiling
-  # (including candidates) at the creation site — not only in the planner.
   if [[ "$name_prefix" == "$pfx" ]]; then
     if ! admit_production_or_refuse "$pool_id"; then
       return 1
@@ -1212,7 +1168,6 @@ reconcile() {
   GH_ENABLE=@githubEnable@
 
   plan=$(plan_pool)
-  # Higher priority first (planner already ordered allocations; honor priority here too).
   local ordered
   ordered=$(jq -r '.pools | sort_by(-.priority) | .[].id' "$POOLS_JSON")
   for id in $ordered; do
@@ -1238,8 +1193,6 @@ reconcile() {
 }
 
 recycle_idle() {
-  # Destroy only healthy idle production guests (all pools) so they are replaced
-  # from the current base. Busy guests finish on their pinned overlay/base.
   local pool_filter="${1:-}"
   log "recycle-idle start filter=${pool_filter:-all}"
   local plan name id
@@ -1446,9 +1399,6 @@ validate_candidate() {
 
   log "validate-candidate: qcow=$qcow pool=$pool_id name=$_CI_CANDIDATE_NAME"
 
-  # Physical safety: candidates are outside production reconciliation but still
-  # consume RAM/vCPU. Refuse by default when production+candidates already at
-  # hostMaxGuests. Runs under the same flock as provision/reconcile.
   if ! admit_candidate_or_refuse "$allow_overcommit"; then
     _CI_CANDIDATE_NAME=""
     trap - EXIT
@@ -1650,41 +1600,18 @@ case "$cmd" in
     ;;
   build-hint)
     cat <<'EOF'
-# Full guest-base refresh when `ci-runnerctl freshness` / Grafana says update available
-# (baked differs from nixpkgs-unstable tip github-runner).
-# Scope of `nix flake update nixpkgs-unstable`:
-#   - Advances ONLY the nixpkgs-unstable flake input (not host nixpkgs / nixpkgs-guest).
-#   - In this flake that input is used for guest github-runner + podman-compose only
-#     (plus the host freshness "baked version" string). The rest of NixOS is unchanged.
+# Guest base refresh when freshness says baked != nixpkgs-unstable tip.
+# `nix flake update nixpkgs-unstable` only bumps guest github-runner + podman-compose.
 
 cd /home/toka/nixosconfig
-
-# 0) Optional: see baked vs nix tip / GitHub latest
 sudo ci-runnerctl freshness
-
-# 1) Bump unstable pin (commit flake.lock afterward)
 nix flake update nixpkgs-unstable --impure
-
-# 2) Build disposable guest qcow2
 nix build --impure .#ci-runner-guest-image -L
-
-# 3) Validate without touching production idle pool
 sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2
 sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 --pool agent
-# optional GitHub listen/job smoke:
-# sudo ci-runnerctl validate-candidate result/ci-runner-base.qcow2 \
-#   --github-repo OWNER/REPO
-
-# 4) Atomically point current.qcow2 at the new base (busy guests keep old overlays)
 sudo ci-runnerctl install-base result/ci-runner-base.qcow2
-
-# 5) Replace idle production guests from the new base
 sudo ci-runnerctl recycle-idle
-
-# 6) Refresh host package / freshness baked-version metric
 sudo nixos-rebuild switch --impure --flake /home/toka/nixosconfig#server
-
-# 7) Confirm
 sudo ci-runnerctl status
 sudo ci-runnerctl freshness
 EOF
@@ -1726,11 +1653,9 @@ EOF
     write_metrics
     ;;
   destroy-all)
-    # Production only; never touches candidate prefixes.
     with_lock reap_orphans boot
     ;;
   flush-dhcp)
-    # Ops recovery: release every ci-net lease whose MAC is not a live domain.
     with_lock flush_orphan_dhcp_leases
     virsh net-dhcp-leases "$NETWORK" 2>/dev/null || true
     ;;

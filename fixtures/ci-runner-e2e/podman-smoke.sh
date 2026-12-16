@@ -1,20 +1,14 @@
 #!/usr/bin/env bash
-# Guest-local Podman compose smoke (run inside disposable CI guest / Actions job).
-# Usage: bash fixtures/ci-runner-e2e/podman-smoke.sh
-# No Python — guest does not bake application interpreters.
+# Podman compose smoke. Usage: bash fixtures/ci-runner-e2e/podman-smoke.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 PROJECT=ci-runner-e2e
 COMPOSE=(podman compose -p "$PROJECT" -f compose.yaml)
-# Set only after the explicit successful down -v + removal assertions complete.
-# EXIT cleanup runs whenever this is still 0 — including when `up -d --wait`
-# itself fails after partially creating containers/volumes (set -e would
-# otherwise exit before any post-up success flag could be set).
+# 0 until successful down -v proof; EXIT cleanup runs while still 0.
 VOLUME_PROOF_DONE=0
 
-# Project-scoped named volumes from compose.yaml (not global Podman state).
 EXPECTED_VOLUMES=(
   "${PROJECT}_pgdata"
   "${PROJECT}_redisdata"

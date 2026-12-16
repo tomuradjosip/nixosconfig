@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# Guest-local Playwright Chromium smoke (run inside disposable CI guest / Actions job).
-# Uses runtime-installed @playwright/test — does NOT bake Playwright into the guest image.
-# HTTP fixture uses Node (from setup-node), not Python.
-# Usage: bash fixtures/ci-runner-e2e/playwright-smoke.sh
-#
-# Default PLAYWRIGHT_VERSION is the current stable validated in this correction pass
-# (npm registry @playwright/test latest = 1.62.1 as of 2026-08-10). Override to pin
-# another explicit version; do not use an unqualified "latest" in CI evidence.
+# Playwright Chromium smoke. Usage: bash fixtures/ci-runner-e2e/playwright-smoke.sh
+# Pin via PLAYWRIGHT_VERSION (default 1.62.1).
 set -euo pipefail
 WORK="$(mktemp -d)"
 SERVER_PID=""

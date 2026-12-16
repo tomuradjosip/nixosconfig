@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
-# Combined Podman + Node HTTP + Playwright Chromium workload for candidate validation.
-# Representative of consuming-app platform needs (Podman + Node HTTP + Playwright), not an app under test.
-# No Python dependency.
+# Combined Podman + Node HTTP + Playwright smoke. Usage: bash fixtures/ci-runner-e2e/combined-smoke.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 PROJECT=ci-runner-e2e
 COMPOSE=(podman compose -p "$PROJECT" -f compose.yaml)
-# Set only after the explicit successful down -v + removal assertions complete.
-# EXIT cleanup runs whenever this is still 0 — including when `up -d --wait`
-# itself fails after partially creating project resources.
+# 0 until successful down -v proof; EXIT cleanup runs while still 0.
 VOLUME_PROOF_DONE=0
 
 EXPECTED_VOLUMES=(

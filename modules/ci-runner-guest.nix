@@ -1,6 +1,4 @@
-# NixOS module for the disposable CI runner guest image.
-# Built into a qcow2 base via packages/ci-runner-guest-image.nix.
-# Must not contain host secrets, GitHub App keys, or application toolchains.
+# Disposable CI runner guest image (no host secrets / App keys / app toolchains).
 {
   config,
   pkgs,
@@ -16,7 +14,6 @@ let
     SEED_ENV="$SEED_DIR/ci-seed.env"
     LOG_TAG=ci-runner-lifecycle
 
-    # Plain echo; systemd StandardOutput=journal+console mirrors to /dev/console (ttyS0).
     log() {
       echo "$LOG_TAG: $*"
     }
@@ -29,7 +26,6 @@ let
 
     log "lifecycle started"
 
-    # Wait for seed ISO (cdrom may appear after virtio root)
     for i in $(seq 1 30); do
       if [[ -f "$SEED_ENV" ]]; then
         break
@@ -73,13 +69,11 @@ let
         log "DNS probe"
         ${pkgs.host}/bin/host example.com >/dev/null
         log "DNS ok"
-        # Optional internal HTTPS probes (from seed PROBE_URLS). Normal TLS verification.
         if [[ -n "''${PROBE_URLS:-}" ]]; then
           for url in $PROBE_URLS; do
             log "internal HTTPS probe $url"
             ${pkgs.curl}/bin/curl --fail --silent --show-error --max-time 10 "$url" >/dev/null
             log "internal HTTPS ok $url"
-            # Record resolver view for the hostname portion when URL is https://host/...
             hostpart="''${url#https://}"
             hostpart="''${hostpart#http://}"
             hostpart="''${hostpart%%/*}"
@@ -108,7 +102,6 @@ let
           exit 2
         fi
         log "host SSH not reachable as expected"
-        # Approved host IP must not imply other host ports (80 / AdGuard UI).
         if ${pkgs.coreutils}/bin/timeout 3 ${pkgs.bash}/bin/bash -c "echo >/dev/tcp/''${LAN_TARGET}/80" 2>/dev/null; then
           log "ERROR: host HTTP port 80 appears open from guest"
           exit 2
@@ -119,7 +112,6 @@ let
           exit 2
         fi
         log "AdGuard UI not reachable as expected"
-        # Platform tooling expected on agent (and CI) guests.
         if ! command -v gh >/dev/null 2>&1; then
           log "ERROR: gh (GitHub CLI) missing from PATH"
           exit 2
@@ -130,7 +122,6 @@ let
           exit 2
         fi
         log "git ok"
-        # Optional Cursor CLI pinned install (workflow-owned version via seed).
         if [[ -n "''${CURSOR_CLI_VERSION:-}" ]]; then
           arch=$(uname -m)
           case "$arch" in
@@ -151,8 +142,7 @@ let
           /root/.local/bin/agent --help >/dev/null
           log "Cursor CLI help ok"
         fi
-        # Host passthrough sockets must not appear. Guest-local rootful Podman may
-        # create /run/podman/podman.sock inside the disposable VM — that is expected.
+        # Host docker/libvirt sockets must not appear (guest-local podman.sock is OK).
         for sock in /var/run/docker.sock /run/docker.sock /var/run/libvirt/libvirt-sock /run/libvirt/libvirt-sock; do
           if [[ -e "$sock" ]]; then
             log "ERROR: host socket visible in guest: $sock"
@@ -174,10 +164,7 @@ let
         export RUNNER_ROOT="$WORK_DIR/state"
         export HOME=/root
         log "configuring ephemeral runner name=$RUNNER_NAME"
-        # --disableupdate is required on NixOS: the runner lives in the immutable
-        # /nix/store, so GitHub's in-place auto-update (download + tar -xzf over its
-        # own dir) fails and kills the listener. The runner is updated by rebuilding
-        # this base image (nixpkgs github-runner), not by GitHub's self-updater.
+        # --disableupdate: runner is in /nix/store; GitHub self-update would break it.
         ${runnerPkg}/bin/Runner.Listener configure \
           --unattended \
           --work "$WORK_DIR/work" \
@@ -205,8 +192,7 @@ in
 {
   boot.loader.grub.enable = true;
   boot.loader.grub.device = "/dev/vda";
-  # Order matters: the LAST console= becomes /dev/console. Keep ttyS0 last so
-  # systemd service output (StandardOutput=console) lands on the captured serial.
+  # Last console= is /dev/console — ttyS0 last for serial capture.
   boot.kernelParams = [
     "console=tty0"
     "console=ttyS0,115200n8"
@@ -246,10 +232,6 @@ in
     hostName = "ci-runner";
     useDHCP = true;
     firewall.enable = true;
-    # Resolver comes from DHCP (libvirt dnsmasq on the CI gateway). That dnsmasq
-    # serves services.ciRunner.internalDnsHosts and forwards other names to
-    # public resolvers — guests must not bypass it with hardcoded 1.1.1.1/8.8.8.8,
-    # and must not use LAN AdGuard directly.
   };
 
   time.timeZone = "UTC";
@@ -261,7 +243,7 @@ in
 
   environment.systemPackages = with pkgs; [
     git
-    gh # GitHub CLI for agent workflows (PR/branch ops); also useful in CI smoke
+    gh
     cacert
     curl
     wget
@@ -276,7 +258,7 @@ in
     gnused
     gawk
     bash
-    host # DNS lookup utility (bind)
+    host
     iputils
     github-runner
     gcc
@@ -284,21 +266,11 @@ in
     pkg-config
   ];
 
-  # Generic ability to execute conventional, dynamically linked Linux binaries that
-  # GitHub Actions tooling downloads at job time (e.g. the Node runtime fetched by
-  # actions/setup-node, prebuilt native npm packages, and Playwright-managed Chromium).
-  # Precompiled binaries expect /lib64/ld-linux-x86-64.so.2, which does not exist on
-  # NixOS; nix-ld installs a shim there and supplies a generic library search path.
-  # NixOS owns this compatibility layer; consuming repositories remain authoritative
-  # for their toolchain *versions* (Node, pnpm, @playwright/test, Chromium revision).
   programs.nix-ld.enable = true;
-  # Chromium runtime libs for Playwright-downloaded browsers (`playwright install
-  # chromium`, not `--with-deps`). Mapped from Playwright's Chromium nativeDeps
-  # (ALSA/ATK/AT-SPI/Cairo/CUPS/DBus/DRM/GBM/GLib/NSPR/NSS/Pango/X11/XCB/xkbcommon
-  # /Fontconfig/Freetype + basic fonts). Not Firefox/WebKit-specific packages.
+  # Chromium libs for Playwright-managed browsers (not --with-deps).
   programs.nix-ld.libraries = with pkgs; [
     alsa-lib
-    at-spi2-core # provides ATK / at-spi2-atk on NixOS 26.05+
+    at-spi2-core
     cairo
     cups
     dbus
@@ -325,29 +297,21 @@ in
     pango
   ];
 
-  # Basic fonts so headless Chromium can render text without a desktop environment.
   fonts.packages = with pkgs; [
     dejavu_fonts
     liberation_ttf
   ];
   fonts.fontconfig.enable = true;
 
-  # Docker Engine is intentionally absent. Rootful Podman is guest-local only:
-  # no host socket, no Docker socket compat, no privileged containers by default.
-  # Runner job code already executes as root in this disposable VM (Option A).
+  # No Docker Engine; rootful Podman is guest-local only (no host/docker.sock).
   virtualisation.docker.enable = lib.mkForce false;
   virtualisation.podman = {
     enable = true;
     dockerCompat = false;
     dockerSocket.enable = false;
-    # Container-to-container DNS inside the guest (postgres/redis compose stacks).
     defaultNetwork.settings.dns_enabled = true;
-    # Keep compose on the wrapped podman PATH; provider pin is via containers.conf
-    # + PODMAN_COMPOSE_PROVIDER (not ambiguous docker-compose discovery).
     extraPackages = [ pkgs.podman-compose ];
   };
-  # Deterministic Compose provider: unstable-pinned podman-compose 1.6.0+ for
-  # `podman compose up -d --wait` (guest stable only ships 1.5.0).
   virtualisation.containers.containersConf.settings.engine = {
     compose_providers = [ "${pkgs.podman-compose}/bin/podman-compose" ];
   };
@@ -367,12 +331,7 @@ in
       "run-ci\\x2dseed.mount"
     ];
     wants = [ "network-online.target" ];
-    # programs.nix-ld only exports NIX_LD via environment.sessionVariables, which is not
-    # applied to systemd services. Set it explicitly here so the runner process — and the
-    # GitHub Actions job steps it spawns — can execute downloaded dynamically linked
-    # binaries (e.g. the Node runtime from actions/setup-node, Playwright Chromium)
-    # via the nix-ld shim. PODMAN_COMPOSE_PROVIDER pins Compose independently of PATH
-    # discovery (docker-compose must not win by accident).
+    # nix-ld sessionVariables do not apply to systemd — export for runner job steps.
     environment = {
       NIX_LD = "/run/current-system/sw/share/nix-ld/lib/ld.so";
       NIX_LD_LIBRARY_PATH = "/run/current-system/sw/share/nix-ld/lib";
@@ -384,12 +343,6 @@ in
       StandardOutput = "journal+console";
       StandardError = "journal+console";
     };
-    # This PATH is inherited by the runner process and therefore by every GitHub Actions
-    # job step. It must resemble a conventional Linux CI environment: the runner extracts
-    # downloaded actions with `tar`/`gzip` (checkout, setup-node, ...), and ordinary shell
-    # `run:` steps expect the standard text/archive utilities. These are generic tools,
-    # not application toolchains (which repositories install themselves via setup-node etc.).
-    # podman / podman-compose are guest platform tools for disposable test services.
     path = with pkgs; [
       coreutils
       bash
@@ -412,12 +365,10 @@ in
       findutils
       config.virtualisation.podman.package
       podman-compose
-      procps # free/ps for guest resource measurements in CI jobs
+      procps
     ];
     serviceConfig.ExecStart = "${lifecycleScript}";
   };
 
-  # Disposable guest built from nixpkgs-guest (current supported stable NixOS 26.05).
-  # No state is persisted across boots, so this only affects fresh-image defaults.
   system.stateVersion = "26.05";
 }

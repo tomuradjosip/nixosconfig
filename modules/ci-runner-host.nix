@@ -1,13 +1,10 @@
-# Host prerequisites for the ephemeral GitHub Actions runner platform:
-# Directories, packages, libvirt bridge allowlist, multi-pool options.
+# Host options/dirs/packages for ephemeral GitHub Actions runners.
 {
   config,
   pkgs,
   lib,
   secrets,
-  # Baked github-runner version, provided via flake specialArgs (single source of truth
-  # is the unstable github-runner pinned into the guest image). Empty when evaluated
-  # outside the flake; the freshness monitor degrades gracefully in that case.
+  # From flake specialArgs (guest image github-runner); empty outside flake.
   ciRunnerVersion ? "",
   ...
 }:
@@ -53,10 +50,7 @@ let
         desiredIdleCapacity = lib.mkOption {
           type = lib.types.ints.unsigned;
           default = defaultDesiredIdle;
-          description = ''
-            Desired healthy online idle runners (busy=false). 0 disables idle
-            replenishment (polling pools typically use 1).
-          '';
+          description = "Desired online idle runners (busy=false); 0 disables replenishment.";
         };
         maxGuests = lib.mkOption {
           type = lib.types.ints.positive;
@@ -65,10 +59,7 @@ let
         reservedHostSlots = lib.mkOption {
           type = lib.types.ints.unsigned;
           default = defaultReserved;
-          description = ''
-            Host guest slots reserved for this pool that lower-priority pools may
-            not consume (CI starvation protection when an agent is busy).
-          '';
+          description = "Host slots lower-priority pools may not consume when allocating new guests.";
         };
         priority = lib.mkOption {
           type = lib.types.int;
@@ -140,15 +131,12 @@ in
 
     dhcpRangeEnd = lib.mkOption {
       type = lib.types.str;
-      # Wide pool: each ephemeral guest uses a random MAC; leases outlive the VM
-      # unless destroy_guest dhcp_releases. 10–250 ≈ 241 addresses on a /24.
       default = "192.168.67.250";
       description = "Last address of the ci-net DHCP pool (inclusive).";
     };
 
     dhcpLeaseExpiry = lib.mkOption {
       type = lib.types.ints.positive;
-      # libvirt minimum is 2 minutes; 5m is the backstop if dhcp_release is missed.
       default = 5;
       description = "DHCP lease lifetime (see dhcpLeaseUnit) for ephemeral guest MACs.";
     };
@@ -166,11 +154,7 @@ in
     hostMaxGuests = lib.mkOption {
       type = lib.types.ints.positive;
       default = 3;
-      description = ''
-        Hard ceiling on concurrent managed production guests across ALL pools.
-        Per-pool maxGuests cannot bypass this limit. Evidence-based for this host
-        (HA VM + dense Podman; swap pressure already observed at 3×4 GiB guests).
-      '';
+      description = "Hard ceiling on concurrent production guests across all pools.";
     };
 
     runnerVersion = lib.mkOption {
@@ -193,8 +177,6 @@ in
       default = "192.168.10.7";
     };
 
-    # Top-level GitHub App identity (host-only key). Enables registration for
-    # every pool that has owner/repo when github.enable is true.
     github = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -214,7 +196,6 @@ in
         default = "/persist/etc/secrets/ci-runner/github-app.pem";
         description = "Host-only GitHub App private key (never injected into guests).";
       };
-      # Legacy flat owner/repo — applied to the CI pool when pools.ci.github.* unset.
       owner = lib.mkOption {
         type = lib.types.str;
         default = secretsCi.githubOwner or "";
@@ -227,7 +208,7 @@ in
       };
     };
 
-    # Legacy top-level CI pool aliases (existing configuration.nix).
+    # Legacy CI aliases (still used by configuration.nix).
     domainPrefix = lib.mkOption {
       type = lib.types.str;
       default = "ci-ephemeral-";
@@ -341,7 +322,6 @@ in
 
   config = lib.mkIf cfg.enable (
     let
-      # Merge legacy top-level CI aliases + github.owner/repo into the CI pool.
       ciEffective = cfg.pools.ci // {
         domainPrefix = cfg.domainPrefix;
         candidatePrefix = cfg.candidatePrefix;
@@ -415,7 +395,6 @@ in
           ;
         hostMaxGuests = cfg.hostMaxGuests;
         pools = poolList;
-        # Legacy single-pool fields (CI) kept for flake package defaults / scripts.
         domainPrefix = ciEffective.domainPrefix;
         candidatePrefix = ciEffective.candidatePrefix;
         runnerLabel = ciEffective.runnerLabel;

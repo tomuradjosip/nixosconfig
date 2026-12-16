@@ -131,7 +131,7 @@ services.ciRunner = {
 - `ci-runner-reaper.service` (boot: `reap-boot`, destroys leftover production guests in **all** pools)
 - `ci-runner-reaper-soft.service` (periodic: `reap`, never kills running guests)
 - `ci-runner-provisioner.service` (+ timer every **30s**)
-- `ci-runner-freshness.service` (+ timer, every 12h)
+- `ci-runner-freshness.service` (+ timer, twice daily)
 - timers: `ci-runner-reaper.timer` (`OnCalendar=hourly` + `OnBootSec=15m`; avoid bare `OnUnitActiveSec` — that wedged `active (elapsed)` on long uptime), `ci-runner-provisioner.timer` (30s), `ci-runner-freshness.timer` (`OnCalendar` at 00:00/12:00 + `OnBootSec=10m`; same `OnUnitActiveSec` pitfall)
 
 **Storage:** `/data/ci/{base,overlays,seeds,state,logs}`
@@ -556,14 +556,21 @@ extra `--no-sandbox` flags unless a real Playwright launcher requires them.
 
 ## Runner freshness monitoring
 
-`ci-runner-freshness.timer` (`OnCalendar` twice daily) runs `ci-runnerctl freshness`, which compares the
-baked runner version against the latest published GitHub Actions runner release via the
-public, unauthenticated releases API (no GitHub credentials). It is **observe-only** — it
-never mutates `flake.lock`, rebuilds, or deploys:
+`ci-runner-freshness.timer` (`OnCalendar` twice daily) runs `ci-runnerctl freshness`. It is
+**observe-only** — it never mutates `flake.lock`, rebuilds, or deploys:
+
+- **Actionable update** (`ci_runner_update_available`): baked version vs
+  `github-runner` at **nixpkgs-unstable tip** (`nix eval` of
+  `github:NixOS/nixpkgs/nixos-unstable#github-runner.version`). Fires only when a flake
+  update would actually pick up a newer runner. If the nix tip query fails, this metric
+  stays `0` (silent); consecutive failures are tracked separately.
+- **Deadline**: baked vs latest GitHub `actions/runner` release (public unauthenticated
+  API). Sets `ci_runner_update_deadline_timestamp` independently of nix tip, so the
+  ~30d window still alerts while waiting on nixpkgs.
 
 ```text
-monitor detects runner behind latest release
-  → metric / warning
+nix tip ahead of baked
+  → update_available metric / warning
   → human updates committed flake.lock
   → candidate image rebuilt + validated
   → new base deployed
@@ -572,11 +579,14 @@ monitor detects runner behind latest release
 Textfile metrics (`/var/lib/node_exporter_textfile/ci_runner_freshness.prom`):
 
 - `ci_runner_baked_version_info{version=…}` — baked runner version
-- `ci_runner_latest_version_info{version=…}` — latest published release
-- `ci_runner_update_available` — 1 if baked is behind latest
-- `ci_runner_latest_release_timestamp` — publish time of latest release
-- `ci_runner_update_deadline_timestamp` — latest release + 30d (0 when up to date/unknown)
-- `ci_runner_freshness_check_timestamp` / `ci_runner_freshness_check_success`
+- `ci_runner_latest_version_info{version=…}` — latest published GitHub release
+- `ci_runner_nix_tip_version_info{version=…}` — `github-runner` at nixpkgs-unstable tip
+- `ci_runner_update_available` — 1 if baked differs from nix tip (actionable flake update)
+- `ci_runner_latest_release_timestamp` — publish time of latest GitHub release
+- `ci_runner_update_deadline_timestamp` — GitHub latest + 30d (0 when up to date/unknown)
+- `ci_runner_freshness_check_timestamp` / `ci_runner_freshness_check_success` — GitHub API
+- `ci_runner_nix_tip_check_success` — 1 if nix tip lookup succeeded
+- `ci_runner_nix_tip_check_failures_consecutive` — streak of failed nix tip lookups (alert at ≥5)
 
 ## Build / install base image
 
@@ -596,7 +606,7 @@ sudo ci-runnerctl build-hint   # canonical command list
 Human-controlled source changes (Git stays authoritative over flake inputs):
 
 1. Update a flake input in `flake.nix`/`flake.lock` and **commit** it:
-   - `nixpkgs-unstable` → newer `github-runner` (freshness monitor flags this), or
+   - `nixpkgs-unstable` → newer `github-runner` (freshness `update_available` when tip ahead), or
    - `nixpkgs-guest` → newer supported stable NixOS.
 2. Build a candidate base image: `nix build .#ci-runner-guest-image -L`.
 3. Validate with `validate-candidate` (never touches production idle pool / `install-base` /
@@ -816,8 +826,9 @@ serial log; job stdout/stderr is also visible in the GitHub Actions run UI.
 
 **Runner won't register / picks up no jobs**
 - `Current runner version` in the serial log must be **≥ 2.329.0** and within **30 days** of
-  the latest release (`ci-runnerctl freshness` → `update_available`). If behind, bump
-  `nixpkgs-unstable`, rebuild, `validate-candidate`, `install-base`, `recycle-idle`.
+  the latest GitHub release (`ci-runnerctl freshness` → deadline / GitHub latest). When
+  `update_available` is set (nix tip ahead of baked), bump `nixpkgs-unstable`, rebuild,
+  `validate-candidate`, `install-base`, `recycle-idle`.
 - Job stuck "queued": confirm the workflow `runs-on` labels match `nixos-ephemeral-ci,self-hosted,Linux,X64`.
 - `ci_runner_github_ok 0` / `saturated 1`: check App credentials and whether the pool is at `maxGuests` with no idle.
 

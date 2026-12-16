@@ -162,10 +162,11 @@ Reconciled the platform after the initial validation. Architecture unchanged; fi
   can pause queuing immediately. Baked runner **2.336.0** == latest release 2.336.0.
 
 ### Runner freshness monitoring
-- `ci-runner-freshness.timer` (12h) → `ci-runnerctl freshness` compares baked vs latest via
-  the public releases API (no credentials) and writes `ci_runner_freshness.prom`. Live run:
-  `baked 2.336.0 / latest 2.336.0 / update_available 0 / check_success 1`. Observe-only —
-  never edits `flake.lock`.
+- `ci-runner-freshness.timer` (twice daily) → `ci-runnerctl freshness` compares baked vs
+  **nixpkgs-unstable tip** for `update_available`, and vs GitHub latest for the ~30d
+  deadline; writes `ci_runner_freshness.prom`. Observe-only — never edits `flake.lock`.
+  Nix tip query failures leave `update_available=0` and increment
+  `ci_runner_nix_tip_check_failures_consecutive` (alert at ≥5).
 
 ### Generic Node compatibility — real disposable GitHub Actions run
 Run on a dedicated private repo

@@ -998,11 +998,17 @@ write_metrics() {
 }
 
 check_freshness() {
-  mkdir -p "$TEXTFILE_DIR"
+  mkdir -p "$TEXTFILE_DIR" "$STATE_DIR"
   local baked="$RUNNER_VERSION"
   local now latest published latest_ts ok update deadline_ts json
+  local nix_tip nix_ok nix_fail_file nix_fails
   now=$(date +%s)
   latest=""; published=""; latest_ts=0; ok=0; update=0; deadline_ts=0
+  nix_tip=""; nix_ok=0
+  nix_fail_file="$STATE_DIR/nix_tip_check_failures"
+  nix_fails=0
+
+  # GitHub latest → deadline only (not update_available).
   if json=$(curl -fsS --max-time 20 \
       -H "Accept: application/vnd.github+json" \
       -H "X-GitHub-Api-Version: 2022-11-28" \
@@ -1014,14 +1020,31 @@ check_freshness() {
       if [[ -n "$published" ]]; then
         latest_ts=$(date -d "$published" +%s 2>/dev/null || echo 0)
       fi
-      if [[ -n "$baked" && "$baked" != "$latest" ]]; then
-        update=1
-        if [[ "$latest_ts" -gt 0 ]]; then
-          deadline_ts=$((latest_ts + 30 * 86400))
-        fi
+      if [[ -n "$baked" && "$baked" != "$latest" && "$latest_ts" -gt 0 ]]; then
+        deadline_ts=$((latest_ts + 30 * 86400))
       fi
     fi
   fi
+
+  # nixpkgs-unstable tip → actionable update_available (silent on query failure).
+  if nix_tip=$(timeout 240 nix eval --raw --impure \
+      'github:NixOS/nixpkgs/nixos-unstable#github-runner.version' 2>/dev/null); then
+    nix_tip=$(printf '%s' "$nix_tip" | tr -d '[:space:]')
+    if [[ -n "$nix_tip" ]]; then
+      nix_ok=1
+      echo 0 >"$nix_fail_file"
+      if [[ -n "$baked" && "$baked" != "$nix_tip" ]]; then
+        update=1
+      fi
+    fi
+  fi
+  if [[ "$nix_ok" != "1" ]]; then
+    bump_counter "$nix_fail_file"
+    nix_tip=""
+  fi
+  [[ -f "$nix_fail_file" ]] && nix_fails=$(cat "$nix_fail_file")
+  [[ "$nix_fails" =~ ^[0-9]+$ ]] || nix_fails=0
+
   local tmp="$FRESHNESS_FILE.$$.tmp"
   {
     echo '# HELP ci_runner_baked_version_info Runner version baked into the current guest image (version is a label).'
@@ -1030,7 +1053,10 @@ check_freshness() {
     echo '# HELP ci_runner_latest_version_info Latest published GitHub Actions runner release (version is a label).'
     echo '# TYPE ci_runner_latest_version_info gauge'
     echo "ci_runner_latest_version_info{version=\"${latest:-unknown}\"} 1"
-    echo '# HELP ci_runner_update_available 1 if the baked runner is behind the latest published release.'
+    echo '# HELP ci_runner_nix_tip_version_info github-runner version at nixpkgs-unstable tip (version is a label).'
+    echo '# TYPE ci_runner_nix_tip_version_info gauge'
+    echo "ci_runner_nix_tip_version_info{version=\"${nix_tip:-unknown}\"} 1"
+    echo '# HELP ci_runner_update_available 1 if baked runner differs from nixpkgs-unstable tip (actionable flake update).'
     echo '# TYPE ci_runner_update_available gauge'
     echo "ci_runner_update_available $update"
     echo '# HELP ci_runner_latest_release_timestamp Unix time the latest runner release was published.'
@@ -1045,14 +1071,25 @@ check_freshness() {
     echo '# HELP ci_runner_freshness_check_success 1 if the last freshness check reached the GitHub releases API.'
     echo '# TYPE ci_runner_freshness_check_success gauge'
     echo "ci_runner_freshness_check_success $ok"
+    echo '# HELP ci_runner_nix_tip_check_success 1 if the last check resolved github-runner from nixpkgs-unstable tip.'
+    echo '# TYPE ci_runner_nix_tip_check_success gauge'
+    echo "ci_runner_nix_tip_check_success $nix_ok"
+    echo '# HELP ci_runner_nix_tip_check_failures_consecutive Consecutive failed nix tip lookups (reset on success).'
+    echo '# TYPE ci_runner_nix_tip_check_failures_consecutive gauge'
+    echo "ci_runner_nix_tip_check_failures_consecutive $nix_fails"
   } >"$tmp"
   mv -f "$tmp" "$FRESHNESS_FILE"
   echo "baked runner : ${baked:-unknown}"
-  echo "latest runner: ${latest:-unknown} (check_success=$ok)"
+  echo "github latest: ${latest:-unknown} (check_success=$ok)"
+  echo "nix tip      : ${nix_tip:-unknown} (check_success=$nix_ok, consecutive_failures=$nix_fails)"
   if [[ "$update" == "1" ]]; then
     local human="unknown"
     [[ "$deadline_ts" -gt 0 ]] && human=$(date -d "@$deadline_ts" -Is 2>/dev/null || echo unknown)
-    echo "UPDATE AVAILABLE: bump nixpkgs-unstable, rebuild + validate + install-base. Deadline ~$human"
+    echo "UPDATE AVAILABLE: nixpkgs-unstable tip has ${nix_tip}; bump flake, rebuild + validate + install-base. GitHub deadline ~$human"
+  elif [[ "$deadline_ts" -gt 0 ]]; then
+    local human
+    human=$(date -d "@$deadline_ts" -Is 2>/dev/null || echo unknown)
+    echo "no nix update yet (tip matches baked or nix tip unknown); GitHub ahead — deadline ~$human"
   else
     echo "up to date (or latest unknown; nothing to do)"
   fi
@@ -1613,7 +1650,8 @@ case "$cmd" in
     ;;
   build-hint)
     cat <<'EOF'
-# Full guest-base refresh when `ci-runnerctl freshness` / Grafana says update available.
+# Full guest-base refresh when `ci-runnerctl freshness` / Grafana says update available
+# (baked differs from nixpkgs-unstable tip github-runner).
 # Scope of `nix flake update nixpkgs-unstable`:
 #   - Advances ONLY the nixpkgs-unstable flake input (not host nixpkgs / nixpkgs-guest).
 #   - In this flake that input is used for guest github-runner + podman-compose only
@@ -1621,7 +1659,7 @@ case "$cmd" in
 
 cd /home/toka/nixosconfig
 
-# 0) Optional: see baked vs latest
+# 0) Optional: see baked vs nix tip / GitHub latest
 sudo ci-runnerctl freshness
 
 # 1) Bump unstable pin (commit flake.lock afterward)

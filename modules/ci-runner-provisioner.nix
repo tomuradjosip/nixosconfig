@@ -110,15 +110,17 @@ in
       };
     };
 
-    # Observe-only runner freshness monitor: compares the baked runner version against the
-    # latest published GitHub release and exposes node_exporter textfile metrics. It never
-    # mutates flake.lock or deploys — the Git repository stays authoritative over inputs.
+    # Observe-only runner freshness monitor: compares baked runner vs nixpkgs-unstable tip
+    # for actionable updates, and GitHub releases for the ~30d deadline. Exposes
+    # node_exporter textfile metrics. Never mutates flake.lock or deploys.
     systemd.services.ci-runner-freshness = {
-      description = "Check ephemeral CI runner version against latest GitHub release";
+      description = "Check ephemeral CI runner version against nix tip and GitHub release";
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       serviceConfig = {
         Type = "oneshot";
+        # Cold nix flake fetch of nixpkgs-unstable can take a few minutes.
+        TimeoutStartSec = "5min";
         ExecStart = "${cfg.package}/bin/ci-runnerctl freshness";
       };
     };

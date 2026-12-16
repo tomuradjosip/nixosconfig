@@ -108,6 +108,8 @@ let
     pkgs.iproute2
     pkgs.systemd
     pkgs.gh
+    # Freshness: nix eval of nixpkgs-unstable tip github-runner.version
+    pkgs.nix
     # dhcp_release: purge libvirt dnsmasq leases for destroyed ephemeral MACs
     pkgs.dnsmasq
   ];

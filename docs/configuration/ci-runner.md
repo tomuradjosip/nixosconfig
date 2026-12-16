@@ -132,7 +132,7 @@ services.ciRunner = {
 - `ci-runner-reaper-soft.service` (periodic: `reap`, never kills running guests)
 - `ci-runner-provisioner.service` (+ timer every **30s**)
 - `ci-runner-freshness.service` (+ timer, every 12h)
-- timers: `ci-runner-reaper.timer` (`OnCalendar=hourly` + `OnBootSec=15m`; avoid bare `OnUnitActiveSec` — that wedged `active (elapsed)` on long uptime), `ci-runner-provisioner.timer` (30s), `ci-runner-freshness.timer` (12h)
+- timers: `ci-runner-reaper.timer` (`OnCalendar=hourly` + `OnBootSec=15m`; avoid bare `OnUnitActiveSec` — that wedged `active (elapsed)` on long uptime), `ci-runner-provisioner.timer` (30s), `ci-runner-freshness.timer` (`OnCalendar` at 00:00/12:00 + `OnBootSec=10m`; same `OnUnitActiveSec` pitfall)
 
 **Storage:** `/data/ci/{base,overlays,seeds,state,logs}`
 
@@ -556,7 +556,7 @@ extra `--no-sandbox` flags unless a real Playwright launcher requires them.
 
 ## Runner freshness monitoring
 
-`ci-runner-freshness.timer` (every 12h) runs `ci-runnerctl freshness`, which compares the
+`ci-runner-freshness.timer` (`OnCalendar` twice daily) runs `ci-runnerctl freshness`, which compares the
 baked runner version against the latest published GitHub Actions runner release via the
 public, unauthenticated releases API (no GitHub credentials). It is **observe-only** — it
 never mutates `flake.lock`, rebuilds, or deploys:

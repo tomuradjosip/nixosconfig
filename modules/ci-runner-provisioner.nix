@@ -123,12 +123,15 @@ in
       };
     };
 
+    # Same OnUnitActiveSec pitfall as soft-reaper: a 12h interval can sit
+    # active (elapsed) forever after a mid-boot timer restart on long uptime.
+    # OnCalendar twice daily + Persistent survives rebuilds.
     systemd.timers.ci-runner-freshness = {
       description = "Periodically check CI runner version freshness";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "10m";
-        OnUnitActiveSec = "12h";
+        OnCalendar = "*-*-* 00,12:00:00";
         Persistent = true;
         Unit = "ci-runner-freshness.service";
       };

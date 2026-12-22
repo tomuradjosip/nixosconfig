@@ -4,7 +4,7 @@
 #
 # Features:
 # - Backs up directly to remote repo (no local repo)
-# - Automatic remote repository initialization
+# - Stale-lock cleanup and initialization of missing repositories
 # - Configurable retention policy
 # - Comprehensive logging with timestamps
 # - Proper error handling
@@ -67,12 +67,8 @@ pkgs.writeShellApplication {
     echo "Log file: $LOG_FILE"
     echo "----------------------------------------"
 
-    # Initialize remote repository if it doesn't exist
-    if ! restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" snapshots >/dev/null 2>&1; then
-      echo "Initializing remote Restic repository..."
-      restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" init
-      echo "Remote repository initialized successfully"
-    fi
+    ${builtins.readFile ./restic-prepare.sh}
+    prepare_repository -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD"
 
     # Perform backup directly to remote repo
     echo "Creating backup snapshot..."
@@ -87,9 +83,6 @@ pkgs.writeShellApplication {
       ${builtins.concatStringsSep " \\\n      " (map (path: ''"${path}"'') backupPaths)}
 
     echo "Backup snapshot created successfully"
-
-    # Remove any stale locks from interrupted runs
-    restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" unlock --remove-all 2>/dev/null || true
 
     # Cleanup old snapshots
     echo "Cleaning up old remote snapshots..."

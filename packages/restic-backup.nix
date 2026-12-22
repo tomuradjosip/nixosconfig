@@ -3,7 +3,7 @@
 # Purpose: Automated Restic backup with cleanup and logging
 #
 # Features:
-# - Automatic repository initialization
+# - Stale-lock cleanup and initialization of missing repositories
 # - Comprehensive logging with timestamps
 # - Configurable retention policy
 # - Weekly integrity checks
@@ -62,12 +62,8 @@ pkgs.writeShellApplication {
     echo "Log file: $LOG_FILE"
     echo "----------------------------------------"
 
-    # Initialize repository if it doesn't exist
-    if ! restic snapshots >/dev/null 2>&1; then
-      echo "Initializing Restic repository..."
-      restic init
-      echo "Repository initialized successfully"
-    fi
+    ${builtins.readFile ./restic-prepare.sh}
+    prepare_repository -r "$RESTIC_REPOSITORY"
 
     # Perform backup
     echo "Creating backup snapshot..."

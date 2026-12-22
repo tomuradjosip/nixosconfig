@@ -7,6 +7,9 @@
 }:
 
 let
+  appdata = "/containers/homelab/appdata";
+  dumpDir = "${appdata}/database-dumps";
+
   #############################################################################
   # RESTIC BACKUP CONFIGURATION
   #
@@ -42,7 +45,9 @@ let
       "*/node_modules/*"
       "*/.git/*"
 
-      # SQLite WAL/journal files (we have proper .backup dumps)
+      # Temporary working directories and SQLite sidecars. Restore SQLite
+      # from the validated copies, not a live database without its WAL.
+      "*/.db-dump-*"
       "*-shm"
       "*-wal"
 
@@ -114,35 +119,69 @@ let
     #############################################################################
     # PRE-BACKUP DATABASE DUMPS
     #
-    # Databases need consistent dumps before Restic snapshots them.
-    # Add entries here when new services with databases are added.
-    # Dump files are written alongside the source DB and picked up by Restic.
-    #############################################################################
+    # Keep the existing Vaultwarden/Vikunja restore paths. Put new copies in
+    # a private directory already covered by Restic, outside application mounts.
+    sqliteDumps =
+      lib.mapAttrsToList
+        (name: path: {
+          inherit name path;
+          outputPath =
+            if
+              builtins.elem name [
+                "vaultwarden"
+                "vikunja"
+              ]
+            then
+              "${path}.backup"
+            else
+              "${dumpDir}/${name}.sqlite";
+        })
+        {
+          vaultwarden = "${appdata}/vaultwarden/data/db.sqlite3";
+          vikunja = "${appdata}/vikunja/vikunja.db";
+          grafana = "${appdata}/monitoring/grafana/grafana.db";
+          jellyfin = "${appdata}/jellyfin/config/data/jellyfin.db";
+          streamyfin = "${appdata}/jellyfin/config/data/streamyfin_plugin.db";
+          jellyseerr = "${appdata}/jellyseerr/db/db.sqlite3";
+          rustdesk = "${appdata}/rustdesk/db_v2.sqlite3";
+          nodecast-tv = "${appdata}/arr/nodecast-tv/content.db";
+          cleanuparr = "${appdata}/cleanuparr/cleanuparr.db";
+          cleanuparr-users = "${appdata}/cleanuparr/users.db";
+          cleanuparr-events = "${appdata}/cleanuparr/events.db";
+          sonarr = "${appdata}/sonarr/sonarr.db";
+          radarr = "${appdata}/radarr/radarr.db";
+          prowlarr = "${appdata}/prowlarr/prowlarr.db";
+          bazarr = "${appdata}/bazarr/db/bazarr.db";
+          profilarr = "${appdata}/profilarr/profilarr.db";
+          open-webui = "${appdata}/llm/open-webui/webui.db";
+          chroma = "${appdata}/llm/open-webui/vector_db/chroma.sqlite3";
+          audiobookshelf = "${appdata}/books/audiobookshelf/config/absdatabase.sqlite";
+          shelfmark = "${appdata}/books/shelfmark/users.db";
+          calibre-web = "${appdata}/books/calibre-web/app.db";
+          calibre-web-automated = "${appdata}/books/calibre-web/cwa.db";
+          calibre-gdrive = "${appdata}/books/calibre-web/gdrive.db";
+          calibre-library = "/bulk/media/calibre-web/library/metadata.db";
+          calibre-notes = "/bulk/media/calibre-web/library/.calnotes/notes.db";
+          storyteller = "/bulk/media/storyteller/storyteller.db";
+        };
 
-    # SQLite databases: { name, path }
-    # Dumps to <path>.backup using sqlite3 .backup command
-    sqliteDumps = [
-      {
-        name = "vaultwarden";
-        path = "/containers/homelab/appdata/vaultwarden/data/db.sqlite3";
-      }
-      {
-        name = "vikunja";
-        path = "/containers/homelab/appdata/vikunja/vikunja.db";
-      }
-    ];
-
-    # PostgreSQL databases: { name, container, user, database, outputPath }
-    # Dumps via podman exec using pg_dump
+    # Only live clusters with validated dumps can be excluded. Immich is
+    # disabled, so its original data and application backups remain in scope.
     postgresDumps = [
-      # Uncomment when Immich is re-enabled:
-      # {
-      #   name = "immich";
-      #   container = "immich-postgres";
-      #   user = "postgres";
-      #   database = "immich";
-      #   outputPath = "/containers/homelab/appdata/immich/backups/pg_dump.sql";
-      # }
+      {
+        name = "linkwarden";
+        container = "linkwarden-postgres";
+        database = "postgres";
+        outputPath = "${dumpDir}/linkwarden.dump";
+        dataDir = "${appdata}/productivity/linkwarden/pgdata";
+      }
+      {
+        name = "dispatcharr";
+        container = "dispatcharr";
+        database = "dispatcharr";
+        outputPath = "${dumpDir}/dispatcharr.dump";
+        dataDir = "${appdata}/dispatcharr/db";
+      }
     ];
   };
 
@@ -206,6 +245,7 @@ let
   };
 
   preBackupDumpsPackage = pkgs.callPackage ../packages/pre-backup-dumps.nix {
+    podmanUser = secrets.username;
     sqliteDumps = backupConfig.sqliteDumps;
     postgresDumps = backupConfig.postgresDumps;
   };
@@ -242,6 +282,7 @@ let
     repositoryPath = backupConfig.repositoryPath;
     backupPaths = backupConfig.backupPaths;
     excludePatterns = backupConfig.excludePatterns;
+    postgresDataDirs = map (db: db.dataDir) backupConfig.postgresDumps;
     backupTag = backupConfig.backupTag;
     keepDaily = backupConfig.keepDaily;
     keepWeekly = backupConfig.keepWeekly;
@@ -254,6 +295,7 @@ in
 {
   # Create directories for Restic backups
   systemd.tmpfiles.rules = [
+    "d ${dumpDir} 0700 root root -"
     "d ${backupConfig.logDir} 0755 root root -"
     "d ${backupConfig.cacheDir} 0700 root root -"
   ];
@@ -278,6 +320,28 @@ in
     create = "644 root root";
   };
 
+  # Restic starts this oneshot synchronously. A failed dump is visible to
+  # Grafana independently, so it cannot block unrelated offsite backups.
+  systemd.services.restic-database-dumps = {
+    description = "Create and validate SQLite and PostgreSQL backups";
+    after = [ "local-fs.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${preBackupDumpsPackage}/bin/pre-backup-dumps";
+      TimeoutStartSec = "30min";
+      UMask = "0077";
+      ProtectSystem = "strict";
+      ProtectHome = "read-only";
+      PrivateTmp = true;
+      # SQLite opens sources read-only but may need to create -shm and
+      # -wal files. A missing source directory must not block other dumps.
+      ReadWritePaths = [
+        dumpDir
+      ]
+      ++ lib.unique (map (db: "-${builtins.dirOf db.path}") backupConfig.sqliteDumps);
+    };
+  };
+
   # Systemd service for Restic backup using the package
   systemd.services.restic-backup = {
     description = "Restic scheduled backup service";
@@ -287,7 +351,6 @@ in
     };
     serviceConfig = {
       Type = "oneshot";
-      ExecStartPre = "${preBackupDumpsPackage}/bin/pre-backup-dumps";
       ExecStart = "${resticBackupPackage}/bin/restic-backup";
       EnvironmentFile = "/etc/restic/environment";
       User = "root";
@@ -299,10 +362,7 @@ in
         backupConfig.repositoryPath
         backupConfig.logDir
         backupConfig.cacheDir
-      ]
-      # Allow writing dump files next to source databases
-      ++ map (db: builtins.dirOf db.path) backupConfig.sqliteDumps
-      ++ map (db: builtins.dirOf db.outputPath) backupConfig.postgresDumps;
+      ];
     };
   };
 

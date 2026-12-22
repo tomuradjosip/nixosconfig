@@ -21,6 +21,7 @@
   repositoryPath,
   backupPaths,
   excludePatterns,
+  postgresDataDirs,
   backupTag,
   keepDaily,
   keepWeekly,
@@ -36,6 +37,7 @@ pkgs.writeShellApplication {
   runtimeInputs = with pkgs; [
     restic
     coreutils
+    systemd
   ];
 
   text = ''
@@ -65,11 +67,23 @@ pkgs.writeShellApplication {
     ${builtins.readFile ./restic-prepare.sh}
     prepare_repository -r "$RESTIC_REPOSITORY"
 
+    # A fresh, successful oneshot is the only authority for excluding PGDATA.
+    # On failure keep the last good dumps and include the raw directories too.
+    pg_excludes=()
+    if systemctl start restic-database-dumps.service; then
+      pg_excludes=(${pkgs.lib.escapeShellArgs (map (dir: "--exclude=${dir}") postgresDataDirs)})
+      echo "Database dumps validated. Excluding live PostgreSQL directories."
+    else
+      echo "WARNING: Database dump failed. Including live PostgreSQL directories."
+      echo "See journalctl -u restic-database-dumps.service"
+    fi
+
     # Perform backup
     echo "Creating backup snapshot..."
     restic backup \
       --verbose \
       --tag "${backupTag}" \
+      "''${pg_excludes[@]}" \
       ${
         builtins.concatStringsSep " \\\n      " (map (pattern: ''--exclude="${pattern}"'') excludePatterns)
       } \

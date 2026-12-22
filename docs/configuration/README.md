@@ -43,6 +43,22 @@ To import Home Assistant OS on the LAN bridge **`br0`**, use the commands in **[
 ### Ephemeral CI runners (libvirt)
 Disposable GitHub Actions runners on an isolated NAT network: **[CI runner platform](ci-runner.md)**.
 
+### Database backups
+
+The daily Restic service starts `restic-database-dumps.service` and waits for it to finish. Edit the SQLite and PostgreSQL lists in [backup.nix](../../modules/backup.nix) when adding, moving or retiring a database.
+
+- Vaultwarden and Vikunja keep their `.backup` copies alongside their databases. All other configured copies go under `/containers/homelab/appdata/database-dumps/` as `<name>.sqlite` or `<name>.dump`. These files are readable only by root.
+- Use the validated SQLite copies for recovery. Restic excludes the live WAL files. The Calibre library and Storyteller copies cover database contents only.
+- PostgreSQL dumps use the container owner's Podman socket and the container's `pg_dump`. The host checks the archive catalog and decodes all data offline. Keep the host reader compatible with the newest container database version. Each dump covers the named database, with cluster roles managed separately.
+- A failed dump leaves its previous copy in place and triggers the Grafana backup alert. Restic still runs and includes both live PostgreSQL directories as a fallback. Treat the last validated dumps as the recovery source. A successful file snapshot alone does not establish database freshness.
+
+Check the dump journal for the affected database. After fixing the cause, run the full backup to refresh the local and offsite snapshots.
+
+```bash
+journalctl -u restic-database-dumps.service --since today
+sudo systemctl start restic-backup.service
+```
+
 ## Configuration Workflow
 
 1. **Edit** relevant module files

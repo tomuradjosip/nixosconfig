@@ -11,6 +11,9 @@ let
     {
       repository,
       publicKey ? null,
+      offsite ? false,
+      backupTag ? repository,
+      maxSnapshotAgeHours ? 72,
     }:
     let
       user = "restic-${name}";
@@ -20,6 +23,12 @@ let
     # Leave room for the temporary directory's leading dot and .XXXXXXXX suffix.
     else if builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,244}" repository == null then
       throw "resticSftp.${name}.repository must be a single directory name of up to 245 characters, starting with a letter or digit and containing only letters, digits, dots, underscores or hyphens."
+    else if !builtins.isBool offsite then
+      throw "resticSftp.${name}.offsite must be true or false."
+    else if !builtins.isInt maxSnapshotAgeHours || maxSnapshotAgeHours < 1 then
+      throw "resticSftp.${name}.maxSnapshotAgeHours must be a positive integer."
+    else if builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" backupTag == null then
+      throw "resticSftp.${name}.backupTag must be a single tag using letters, digits, dots, underscores or hyphens."
     else
       lib.nameValuePair user {
         inherit publicKey;

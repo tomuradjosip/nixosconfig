@@ -116,6 +116,39 @@ in
     configFile = blackboxConfig;
   };
 
+  # backup.nix supplies the same repository names and tags used by the copy jobs.
+  systemd.services.restic-freshness = {
+    description = "Check local and Hetzner client snapshots for Grafana";
+    after = [
+      "local-fs.target"
+      "network-online.target"
+    ];
+    wants = [ "network-online.target" ];
+    path = [
+      pkgs.restic
+      pkgs.openssh
+    ];
+    serviceConfig = {
+      Type = "oneshot";
+      EnvironmentFile = "/etc/restic/environment";
+      ExecStart = "${pkgs.python3}/bin/python3 -I -u ${../packages/restic-freshness.py} ${textfileDir}";
+      StateDirectory = "node_exporter_textfile";
+      ProtectSystem = "strict";
+      ProtectHome = "read-only";
+      PrivateTmp = true;
+      ReadWritePaths = [ "/var/lib/restic" ];
+      TimeoutStartSec = "12min";
+    };
+  };
+
+  systemd.timers.restic-freshness = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "3min";
+      OnUnitActiveSec = "15min";
+    };
+  };
+
   # Fetch public IP every 2m (fallback across providers), write to node exporter textfile dir.
   systemd.services.fetch-public-ip = {
     description = "Fetch public IP and expose via node exporter textfile collector";

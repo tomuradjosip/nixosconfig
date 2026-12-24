@@ -264,19 +264,109 @@ let
     cacheDir = backupConfig.cacheDir;
   };
 
-  resticLaptopJosipOffsiteCopyPackage = pkgs.callPackage ../packages/restic-offsite-copy.nix {
-    localRepositoryPath = laptopJosipOffsite.localRepositoryPath;
-    remoteRepositoryPath = laptopJosipOffsite.remoteRepositoryPath;
-    sshPort = laptopJosipOffsite.sshPort;
-    sshUser = secrets.storageBoxUser;
-    sshHost = "${secrets.storageBoxUser}.your-storagebox.de";
-    backupTag = laptopJosipOffsite.backupTag;
-    keepDaily = laptopJosipOffsite.keepDaily;
-    keepWeekly = laptopJosipOffsite.keepWeekly;
-    keepMonthly = laptopJosipOffsite.keepMonthly;
-    logDir = backupConfig.logDir;
-    cacheDir = backupConfig.cacheDir;
+  # SFTP clients have independent timers. Revoking a key must not stop an
+  # enabled mirror or silently drop its freshness checks.
+  clients = lib.mapAttrs (name: client: {
+    inherit (client) repository;
+    localRepositoryPath = "/bulk/backup/${client.repository}";
+    sourceMount = "/run/restic-${name}/repo";
+    expectedUnits = [
+      "restic-${name}.service"
+    ]
+    ++ lib.optional (client.offsite or false) "${mirrorName name}.timer";
+    remoteRepositoryPath = "sftp:${secrets.storageBoxUser}@${secrets.storageBoxUser}.your-storagebox.de:./${client.repository}";
+    backupTag = client.backupTag or client.repository;
+    offsite = client.offsite or false;
+    maxSnapshotAgeHours = client.maxSnapshotAgeHours or 72;
+  }) (lib.optionalAttrs (secrets.diskIds ? bulkData) (secrets.resticSftp or { }));
+
+  mirrors = lib.filterAttrs (_: client: client.offsite) clients;
+  monitored = lib.filterAttrs (
+    name: client: client.offsite || (secrets.resticSftp.${name}.publicKey or null) != null
+  ) clients;
+
+  mac = laptopJosipOffsite // {
+    repository = builtins.baseNameOf laptopJosipOffsite.localRepositoryPath;
+    offsite = true;
+    maxSnapshotAgeHours = 72;
   };
+
+  successStamp = client: "${backupConfig.cacheDir}/${client.repository}.ok";
+
+  clientCopy =
+    client:
+    pkgs.callPackage ../packages/restic-offsite-copy.nix {
+      inherit (client) localRepositoryPath remoteRepositoryPath backupTag;
+      inherit (laptopJosipOffsite)
+        sshPort
+        keepDaily
+        keepWeekly
+        keepMonthly
+        ;
+      inherit (backupConfig) logDir cacheDir;
+      sshUser = secrets.storageBoxUser;
+      sshHost = "${secrets.storageBoxUser}.your-storagebox.de";
+      sourceMount = client.sourceMount or null;
+      successStamp = successStamp client;
+    };
+
+  clientService = client: {
+    description = "Copy ${client.repository} Restic repo to Hetzner Storage Box";
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${clientCopy client}/bin/restic-offsite-copy";
+      EnvironmentFile = "/etc/restic/environment";
+      User = "root";
+      Group = "root";
+      PrivateTmp = true;
+      ProtectHome = "read-only";
+      ProtectSystem = "strict";
+      ReadWritePaths = [
+        (client.sourceMount or client.localRepositoryPath)
+        backupConfig.logDir
+        backupConfig.cacheDir
+        "/root/.ssh"
+      ];
+    };
+  };
+
+  mirrorName = name: "restic-sftp-${name}-offsite-copy";
+  mirrorServices = lib.mapAttrs' (
+    name: client:
+    lib.nameValuePair (mirrorName name) (
+      (clientService client)
+      // {
+        bindsTo = [ "restic-${name}.service" ];
+        after = [
+          "restic-${name}.service"
+          "network-online.target"
+        ];
+        wants = [ "network-online.target" ];
+      }
+    )
+  ) mirrors;
+
+  mirrorTimers = lib.mapAttrs' (
+    name: client:
+    lib.nameValuePair (mirrorName name) {
+      description = "Daily Hetzner copy of ${client.repository}";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "05:00";
+        RandomizedDelaySec = "30m";
+        Persistent = true;
+      };
+    }
+  ) mirrors;
+
+  freshnessConfig = pkgs.writeText "restic-clients.json" (
+    builtins.toJSON {
+      sshCommand = "ssh ${secrets.storageBoxUser}@${secrets.storageBoxUser}.your-storagebox.de -p ${toString laptopJosipOffsite.sshPort} -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 -s sftp";
+      clients = map (client: client // { successStamp = successStamp client; }) (
+        [ mac ] ++ builtins.attrValues monitored
+      );
+    }
+  );
 
   resticBackupPackage = pkgs.callPackage ../packages/restic-backup.nix {
     repositoryPath = backupConfig.repositoryPath;
@@ -294,6 +384,17 @@ let
 in
 {
   assertions = [
+    {
+      assertion = lib.all (
+        client:
+        !(builtins.elem client.remoteRepositoryPath [
+          backupConfig.offsite.repositoryPath
+          mediaBackupConfig.repositoryPath
+          laptopJosipOffsite.remoteRepositoryPath
+        ])
+      ) (builtins.attrValues mirrors);
+      message = "An SFTP mirror cannot use an existing Hetzner backup destination.";
+    }
     {
       assertion = lib.all (
         client:
@@ -333,129 +434,116 @@ in
     create = "644 root root";
   };
 
-  # Restic starts this oneshot synchronously. A failed dump is visible to
-  # Grafana independently, so it cannot block unrelated offsite backups.
-  systemd.services.restic-database-dumps = {
-    description = "Create and validate SQLite and PostgreSQL backups";
-    after = [ "local-fs.target" ];
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${preBackupDumpsPackage}/bin/pre-backup-dumps";
-      TimeoutStartSec = "30min";
-      UMask = "0077";
-      ProtectSystem = "strict";
-      ProtectHome = "read-only";
-      PrivateTmp = true;
-      # SQLite opens sources read-only but may need to create -shm and
-      # -wal files. A missing source directory must not block other dumps.
-      ReadWritePaths = [
-        dumpDir
-      ]
-      ++ lib.unique (map (db: "-${builtins.dirOf db.path}") backupConfig.sqliteDumps);
+  systemd.services = mirrorServices // {
+    restic-freshness.environment.RESTIC_CLIENTS = toString freshnessConfig;
+
+    # Restic starts this oneshot synchronously. A failed dump is visible to
+    # Grafana independently, so it cannot block unrelated offsite backups.
+    restic-database-dumps = {
+      description = "Create and validate SQLite and PostgreSQL backups";
+      after = [ "local-fs.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${preBackupDumpsPackage}/bin/pre-backup-dumps";
+        TimeoutStartSec = "30min";
+        UMask = "0077";
+        ProtectSystem = "strict";
+        ProtectHome = "read-only";
+        PrivateTmp = true;
+        # SQLite opens sources read-only but may need to create -shm and
+        # -wal files. A missing source directory must not block other dumps.
+        ReadWritePaths = [
+          dumpDir
+        ]
+        ++ lib.unique (map (db: "-${builtins.dirOf db.path}") backupConfig.sqliteDumps);
+      };
     };
+
+    # Systemd service for Restic backup using the package
+    restic-backup = {
+      description = "Restic scheduled backup service";
+      after = [ "local-fs.target" ]; # Wait for /bulk to be mounted
+      unitConfig = {
+        OnSuccess = "restic-offsite-copy.service"; # Chain offsite copy on success
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${resticBackupPackage}/bin/restic-backup";
+        EnvironmentFile = "/etc/restic/environment";
+        User = "root";
+        Group = "root";
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          backupConfig.repositoryPath
+          backupConfig.logDir
+          backupConfig.cacheDir
+        ];
+      };
+    };
+
+    # Systemd service for offsite copy (chained from restic-backup via OnSuccess)
+    restic-offsite-copy = {
+      description = "Copy Restic snapshots to Hetzner Storage Box";
+      unitConfig = {
+        OnSuccess = "restic-laptop-josip-offsite-copy.service"; # Chain laptop-josip offsite copy on success
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${resticOffsiteCopyPackage}/bin/restic-offsite-copy";
+        EnvironmentFile = "/etc/restic/environment";
+        User = "root";
+        Group = "root";
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          backupConfig.repositoryPath # Local repo (restic copy needs to write lock files)
+          backupConfig.logDir
+          backupConfig.cacheDir
+          "/root/.ssh" # SSH known_hosts for Hetzner Storage Box
+        ];
+      };
+    };
+
+    restic-laptop-josip-offsite-copy = (clientService mac) // {
+      unitConfig.OnSuccess = "restic-media-backup.service";
+    };
+
+    # Systemd service for media backup (chained from restic-laptop-josip-offsite-copy)
+    restic-media-backup = {
+      description = "Restic media backup to Hetzner Storage Box";
+      after = [ "local-fs.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${resticMediaBackupPackage}/bin/restic-media-backup";
+        EnvironmentFile = "/etc/restic/environment";
+        User = "root";
+        Group = "root";
+        PrivateTmp = true;
+        ProtectHome = "read-only";
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          backupConfig.logDir
+          backupConfig.cacheDir
+          "/root/.ssh"
+        ];
+      };
+    };
+
   };
 
-  # Systemd service for Restic backup using the package
-  systemd.services.restic-backup = {
-    description = "Restic scheduled backup service";
-    after = [ "local-fs.target" ]; # Wait for /bulk to be mounted
-    unitConfig = {
-      OnSuccess = "restic-offsite-copy.service"; # Chain offsite copy on success
-    };
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${resticBackupPackage}/bin/restic-backup";
-      EnvironmentFile = "/etc/restic/environment";
-      User = "root";
-      Group = "root";
-      PrivateTmp = true;
-      ProtectHome = "read-only";
-      ProtectSystem = "strict";
-      ReadWritePaths = [
-        backupConfig.repositoryPath
-        backupConfig.logDir
-        backupConfig.cacheDir
-      ];
-    };
-  };
-
-  # Systemd service for offsite copy (chained from restic-backup via OnSuccess)
-  systemd.services.restic-offsite-copy = {
-    description = "Copy Restic snapshots to Hetzner Storage Box";
-    unitConfig = {
-      OnSuccess = "restic-laptop-josip-offsite-copy.service"; # Chain laptop-josip offsite copy on success
-    };
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${resticOffsiteCopyPackage}/bin/restic-offsite-copy";
-      EnvironmentFile = "/etc/restic/environment";
-      User = "root";
-      Group = "root";
-      PrivateTmp = true;
-      ProtectHome = "read-only";
-      ProtectSystem = "strict";
-      ReadWritePaths = [
-        backupConfig.repositoryPath # Local repo (restic copy needs to write lock files)
-        backupConfig.logDir
-        backupConfig.cacheDir
-        "/root/.ssh" # SSH known_hosts for Hetzner Storage Box
-      ];
-    };
-  };
-
-  # Systemd service for laptop-josip repo offsite copy (chained from restic-offsite-copy)
-  systemd.services.restic-laptop-josip-offsite-copy = {
-    description = "Copy laptop-josip Restic repo to Hetzner Storage Box";
-    unitConfig = {
-      OnSuccess = "restic-media-backup.service"; # Chain media backup on success
-    };
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${resticLaptopJosipOffsiteCopyPackage}/bin/restic-offsite-copy";
-      EnvironmentFile = "/etc/restic/environment";
-      User = "root";
-      Group = "root";
-      PrivateTmp = true;
-      ProtectHome = "read-only";
-      ProtectSystem = "strict";
-      ReadWritePaths = [
-        laptopJosipOffsite.localRepositoryPath
-        backupConfig.logDir
-        backupConfig.cacheDir
-        "/root/.ssh"
-      ];
-    };
-  };
-
-  # Systemd service for media backup (chained from restic-laptop-josip-offsite-copy)
-  systemd.services.restic-media-backup = {
-    description = "Restic media backup to Hetzner Storage Box";
-    after = [ "local-fs.target" ];
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${resticMediaBackupPackage}/bin/restic-media-backup";
-      EnvironmentFile = "/etc/restic/environment";
-      User = "root";
-      Group = "root";
-      PrivateTmp = true;
-      ProtectHome = "read-only";
-      ProtectSystem = "strict";
-      ReadWritePaths = [
-        backupConfig.logDir
-        backupConfig.cacheDir
-        "/root/.ssh"
-      ];
-    };
-  };
-
-  # Systemd timer for scheduled Restic backups
-  systemd.timers.restic-backup = {
-    description = "Daily Restic backup";
-    wantedBy = [ "timers.target" ];
-    timerConfig = {
-      OnCalendar = "04:00";
-      RandomizedDelaySec = "30m";
-      Persistent = true;
+  systemd.timers = mirrorTimers // {
+    # Systemd timer for scheduled Restic backups
+    restic-backup = {
+      description = "Daily Restic backup";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "04:00";
+        RandomizedDelaySec = "30m";
+        Persistent = true;
+      };
     };
   };
 }

@@ -10,7 +10,7 @@
 # - Proper error handling
 #
 # Usage:
-# - Runs automatically after restic-backup via OnSuccess chaining
+# - Scheduled via OnSuccess or independent client timers
 # - Manual execution: sudo restic-offsite-copy
 # - Logs: journalctl -u restic-offsite-copy
 
@@ -28,6 +28,9 @@
   keepMonthly,
   logDir,
   cacheDir,
+  # Client mirrors record completion only after a successful copy and prune.
+  successStamp ? null,
+  sourceMount ? null,
 }:
 
 pkgs.writeShellApplication {
@@ -37,12 +40,14 @@ pkgs.writeShellApplication {
     restic
     openssh
     coreutils
+    jq
+    util-linux
   ];
 
   text = ''
     set -euo pipefail
 
-    LOCAL_REPO="${localRepositoryPath}"
+    LOCAL_REPO="${if sourceMount == null then localRepositoryPath else sourceMount}"
     REMOTE_REPO="${remoteRepositoryPath}"
     export RESTIC_CACHE_DIR="${cacheDir}"
 
@@ -53,7 +58,7 @@ pkgs.writeShellApplication {
 
     # Logging setup
     LOG_DIR="${logDir}"
-    LOG_FILE="$LOG_DIR/offsite-$(date +%Y%m%d_%H%M%S).log"
+    LOG_FILE="$LOG_DIR/offsite-$(date +%Y%m%d_%H%M%S)-$$.log"
 
     # Ensure log directory exists
     mkdir -p "$LOG_DIR"
@@ -73,33 +78,56 @@ pkgs.writeShellApplication {
     echo "Log file: $LOG_FILE"
     echo "----------------------------------------"
 
+    ${pkgs.lib.optionalString (sourceMount != null) ''
+      # Use the pinned bind mount, never a replacement in the shared parent.
+      if ! mountpoint -q "$LOCAL_REPO" || [[ ! "$LOCAL_REPO" -ef "${localRepositoryPath}" ]]; then
+        echo "Source mount missing or changed" >&2
+        exit 1
+      fi
+    ''}
+
+    # Check the source before preparing Hetzner. A first backup may still be
+    # uploading. An empty selection must never trigger remote retention.
+    restic -r "$LOCAL_REPO" unlock
+    latest=$(restic -r "$LOCAL_REPO" --retry-lock 30m snapshots --tag "${backupTag}" --json latest)
+    snapshot=$(jq -r '.[0].id // empty' <<< "$latest")
+    if [[ -z "$snapshot" ]]; then
+      echo "No snapshot tagged ${backupTag} is available yet" >&2
+      exit 1
+    fi
+
     ${builtins.readFile ./restic-prepare.sh}
     prepare_repository -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD"
-
-    # The source must already exist. Never initialize an empty source.
-    restic -r "$LOCAL_REPO" unlock
 
     # Copy only the latest snapshot from local to remote
     echo "Copying latest snapshot to remote repository..."
     restic copy \
+      --retry-lock 30m \
       --verbose \
       --from-repo "$LOCAL_REPO" \
       --repo "$REMOTE_REPO" \
       -o sftp.command="$SFTP_CMD" \
-      --tag "${backupTag}" \
-      latest
+      "$snapshot"
 
-    echo "Snapshot copy completed successfully"
+    # Restic can skip a snapshot that disappeared during concurrent retention.
+    # Verify its persistent ID on the destination before allowing prune.
+    original=$(jq -er '.[0] | .original // .id' <<< "$latest")
+    restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" --retry-lock 30m snapshots --tag "${backupTag}" --json |
+      jq -e --arg id "$original" 'any(.[]; .id == $id or .original == $id)' >/dev/null
+    echo "Snapshot copy verified"
 
     # Cleanup old snapshots on remote
     echo "Cleaning up old remote snapshots..."
     restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" forget \
+      --retry-lock 30m \
       --verbose \
       --tag "${backupTag}" \
       --keep-daily ${toString keepDaily} \
       --keep-weekly ${toString keepWeekly} \
       --keep-monthly ${toString keepMonthly} \
       --prune
+
+    ${pkgs.lib.optionalString (successStamp != null) ''touch "${successStamp}"''}
 
     echo "Remote snapshot cleanup completed"
 

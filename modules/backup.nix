@@ -264,6 +264,19 @@ let
     cacheDir = backupConfig.cacheDir;
   };
 
+  # Keep flock as the visible lock holder. Start the execution timeout only
+  # once the job owns the lock, including verification and retention.
+  hetznerLock = "/run/lock/restic-hetzner.lock";
+  withHetznerLock =
+    command:
+    lib.concatStringsSep " " [
+      "${pkgs.util-linux}/bin/flock --exclusive --verbose"
+      "--timeout ${toString (6 * 3600)} --conflict-exit-code 75"
+      hetznerLock
+      "${pkgs.coreutils}/bin/timeout --verbose --kill-after=2m 16h"
+      command
+    ];
+
   # SFTP clients have independent timers. Revoking a key must not stop an
   # enabled mirror or silently drop its freshness checks.
   clients = lib.mapAttrs (name: client: {
@@ -287,6 +300,7 @@ let
 
   mac = laptopJosipOffsite // {
     repository = builtins.baseNameOf laptopJosipOffsite.localRepositoryPath;
+    expectedUnits = [ "restic-laptop-josip-offsite-copy.timer" ];
     offsite = true;
     maxSnapshotAgeHours = 72;
   };
@@ -310,19 +324,23 @@ let
       successStamp = successStamp client;
     };
 
-  clientService = client: {
-    description = "Copy ${client.repository} Restic repo to Hetzner Storage Box";
+  hetznerService = description: command: writableRepos: {
+    inherit description;
+    after = [
+      "local-fs.target"
+      "network-online.target"
+    ];
+    wants = [ "network-online.target" ];
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = "${clientCopy client}/bin/restic-offsite-copy";
+      ExecStart = withHetznerLock command;
       EnvironmentFile = "/etc/restic/environment";
       User = "root";
       Group = "root";
       PrivateTmp = true;
       ProtectHome = "read-only";
       ProtectSystem = "strict";
-      ReadWritePaths = [
-        (client.sourceMount or client.localRepositoryPath)
+      ReadWritePaths = writableRepos ++ [
         backupConfig.logDir
         backupConfig.cacheDir
         "/root/.ssh"
@@ -330,34 +348,43 @@ let
     };
   };
 
-  mirrorName = name: "restic-sftp-${name}-offsite-copy";
-  mirrorServices = lib.mapAttrs' (
-    name: client:
-    lib.nameValuePair (mirrorName name) (
-      (clientService client)
-      // {
-        bindsTo = [ "restic-${name}.service" ];
-        after = [
-          "restic-${name}.service"
-          "network-online.target"
-        ];
-        wants = [ "network-online.target" ];
-      }
-    )
-  ) mirrors;
+  clientService =
+    client:
+    hetznerService "Copy ${client.repository} Restic repo to Hetzner Storage Box"
+      "${clientCopy client}/bin/restic-offsite-copy"
+      [ (client.sourceMount or client.localRepositoryPath) ];
 
-  mirrorTimers = lib.mapAttrs' (
-    name: client:
-    lib.nameValuePair (mirrorName name) {
-      description = "Daily Hetzner copy of ${client.repository}";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = "05:00";
-        RandomizedDelaySec = "30m";
-        Persistent = true;
-      };
-    }
-  ) mirrors;
+  mirrorName = name: "restic-sftp-${name}-offsite-copy";
+  mirrorServices =
+    lib.mapAttrs' (
+      name: client:
+      let
+        service = clientService client;
+        mount = "restic-${name}.service";
+      in
+      lib.nameValuePair (mirrorName name) (
+        service
+        // {
+          bindsTo = [ mount ];
+          after = service.after ++ [ mount ];
+        }
+      )
+    ) mirrors
+    // {
+      restic-laptop-josip-offsite-copy = clientService mac;
+    };
+
+  dailyTimer = time: description: {
+    inherit description;
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = time;
+      RandomizedDelaySec = "30m";
+      Persistent = true;
+    };
+  };
+
+  mirrorTimers = lib.mapAttrs (_: service: dailyTimer "05:00" service.description) mirrorServices;
 
   freshnessConfig = pkgs.writeText "restic-clients.json" (
     builtins.toJSON {
@@ -409,6 +436,7 @@ in
 
   # Create directories for Restic backups
   systemd.tmpfiles.rules = [
+    "f ${hetznerLock} 0600 root root -"
     "d ${dumpDir} 0700 root root -"
     "d ${backupConfig.logDir} 0755 root root -"
     "d ${backupConfig.cacheDir} 0700 root root -"
@@ -483,67 +511,19 @@ in
       };
     };
 
-    # Systemd service for offsite copy (chained from restic-backup via OnSuccess)
-    restic-offsite-copy = {
-      description = "Copy Restic snapshots to Hetzner Storage Box";
-      unitConfig = {
-        OnSuccess = "restic-laptop-josip-offsite-copy.service"; # Chain laptop-josip offsite copy on success
-      };
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${resticOffsiteCopyPackage}/bin/restic-offsite-copy";
-        EnvironmentFile = "/etc/restic/environment";
-        User = "root";
-        Group = "root";
-        PrivateTmp = true;
-        ProtectHome = "read-only";
-        ProtectSystem = "strict";
-        ReadWritePaths = [
-          backupConfig.repositoryPath # Local repo (restic copy needs to write lock files)
-          backupConfig.logDir
-          backupConfig.cacheDir
-          "/root/.ssh" # SSH known_hosts for Hetzner Storage Box
-        ];
-      };
-    };
+    restic-offsite-copy =
+      hetznerService "Copy Restic snapshots to Hetzner Storage Box"
+        "${resticOffsiteCopyPackage}/bin/restic-offsite-copy"
+        [ backupConfig.repositoryPath ];
 
-    restic-laptop-josip-offsite-copy = (clientService mac) // {
-      unitConfig.OnSuccess = "restic-media-backup.service";
-    };
-
-    # Systemd service for media backup (chained from restic-laptop-josip-offsite-copy)
-    restic-media-backup = {
-      description = "Restic media backup to Hetzner Storage Box";
-      after = [ "local-fs.target" ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${resticMediaBackupPackage}/bin/restic-media-backup";
-        EnvironmentFile = "/etc/restic/environment";
-        User = "root";
-        Group = "root";
-        PrivateTmp = true;
-        ProtectHome = "read-only";
-        ProtectSystem = "strict";
-        ReadWritePaths = [
-          backupConfig.logDir
-          backupConfig.cacheDir
-          "/root/.ssh"
-        ];
-      };
-    };
-
+    restic-media-backup =
+      hetznerService "Restic media backup to Hetzner Storage Box"
+        "${resticMediaBackupPackage}/bin/restic-media-backup"
+        [ ];
   };
 
   systemd.timers = mirrorTimers // {
-    # Systemd timer for scheduled Restic backups
-    restic-backup = {
-      description = "Daily Restic backup";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = "04:00";
-        RandomizedDelaySec = "30m";
-        Persistent = true;
-      };
-    };
+    restic-backup = dailyTimer "04:00" "Daily Restic backup";
+    restic-media-backup = dailyTimer "04:30" "Daily media backup to Hetzner";
   };
 }

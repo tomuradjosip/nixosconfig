@@ -53,15 +53,23 @@ not move existing backups.
 Run `rbt`, check that `ls /` over SFTP shows only `repo`, then run `rb`. Initialize
 `sftp:restic-office@192.168.10.7:/repo` once with the shared Restic password.
 Tag snapshots with the repository name or set `backupTag` to match the client.
-Set `offsite = true;` for a daily copy of the latest tagged snapshot to Hetzner
-between 05:00 and 05:30. Retention is 7 daily, 4 weekly and 6 monthly.
+Set `offsite = true;` to copy the latest tagged snapshot to Hetzner each day.
+Retention is 7 daily, 4 weekly and 6 monthly.
+
+To rotate the key, replace it and rebuild. Set it to `null` and rebuild to block
+new logins. Use `sudo loginctl terminate-user restic-office` to close active sessions.
+
+### Hetzner uploads
+
+The server copy follows its successful local backup. Media starts between 04:30
+and 05:00. Client timers fire between 05:00 and 05:30. Each job waits up to 6 hours
+for the shared lock, then has up to 16 hours to finish. For manual runs, use
+`sudo systemctl start <unit>` so the same lock applies. To identify the holder,
+find the PID with `sudo lslocks | grep restic-hetzner` and run `systemctl status <PID>`.
 
 Grafana alerts via Telegram on failures, snapshots older than `maxSnapshotAgeHours`
 (default 72), a missed copy (30 hours) or a mirror lagging by 36 hours.
 Check `journalctl -u restic-freshness -u restic-sftp-office-offsite-copy` for details.
-
-To rotate the key, replace it and rebuild. Set it to `null` and rebuild to block
-new logins. Use `sudo loginctl terminate-user restic-office` to close active sessions.
 
 ### Database backups
 

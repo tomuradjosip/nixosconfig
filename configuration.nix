@@ -21,6 +21,7 @@ in
     ./modules/persistence.nix
     ./modules/localization.nix
     ./modules/backup.nix
+    ./modules/restic-sftp.nix
     ./modules/backrest.nix
     ./modules/samba.nix
     ./modules/mikrotik-backup.nix

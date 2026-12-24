@@ -43,6 +43,20 @@ To import Home Assistant OS on the LAN bridge **`br0`**, use the commands in **[
 ### Ephemeral CI runners (libvirt)
 Disposable GitHub Actions runners on an isolated NAT network: **[CI runner platform](ci-runner.md)**.
 
+### Restic backups over SFTP
+
+Add a client in `/etc/secrets/config/secrets.nix` using the [template](../../secrets.nix.template).
+The `office` example creates `restic-office` and exposes `/bulk/backup/desktop-office`
+as `/repo`. Each client needs its own directory and key. Changing `repository` does
+not move existing backups.
+
+Run `rbt`, check that `ls /` over SFTP shows only `repo`, then run `rb`. Initialize
+`sftp:restic-office@192.168.10.7:/repo` once with the shared Restic password.
+Configure snapshot tags on the client and offsite copies separately.
+
+To rotate the key, replace it and rebuild. Set it to `null` and rebuild to block
+new logins. Use `sudo loginctl terminate-user restic-office` to close active sessions.
+
 ### Database backups
 
 The daily Restic service starts `restic-database-dumps.service` and waits for it to finish. Edit the SQLite and PostgreSQL lists in [backup.nix](../../modules/backup.nix) when adding, moving or retiring a database.

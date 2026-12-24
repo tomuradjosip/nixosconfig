@@ -293,6 +293,19 @@ let
   };
 in
 {
+  assertions = [
+    {
+      assertion = lib.all (
+        client:
+        !(builtins.elem "/bulk/backup/${client.repository}" [
+          backupConfig.repositoryPath
+          laptopJosipOffsite.localRepositoryPath
+        ])
+      ) (builtins.attrValues (secrets.resticSftp or { }));
+      message = "A resticSftp repository conflicts with an existing backup job in backup.nix.";
+    }
+  ];
+
   # Create directories for Restic backups
   systemd.tmpfiles.rules = [
     "d ${dumpDir} 0700 root root -"

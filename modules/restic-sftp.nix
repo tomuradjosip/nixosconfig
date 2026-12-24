@@ -59,8 +59,8 @@ let
     if match == null then null else builtins.head match
   ) (lib.filterAttrs (_: client: client.publicKey != null) accounts);
 
-  disks = lib.imap (i: _: "data${toString i}") secrets.diskIds.bulkData;
-  storage = [ "bulk.mount" ] ++ map (disk: "mnt-${disk}.mount") disks;
+  storage = import ./backup-storage.nix { inherit pkgs lib secrets; };
+  check = storage.guard storage.bulk [ "/bulk/backup" ];
   mkUser =
     user:
     { publicKey, ... }:
@@ -103,19 +103,19 @@ let
     _: client:
     let
       mount = pkgs.callPackage ../packages/restic-sftp-mount.nix {
-        inherit disks;
         inherit (client) user localRepositoryPath sourceMount;
       };
     in
     lib.nameValuePair client.mountName {
       description = "Bind ${client.repository} into the SFTP jail for ${client.user}";
       wantedBy = [ "multi-user.target" ];
-      bindsTo = storage;
-      after = storage;
+      inherit (check) bindsTo;
+      after = check.bindsTo;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         UMask = "0077";
+        ExecStartPre = check.preflight;
         ExecStart = "${mount}/bin/restic-sftp-mount";
         ExecStop = "${pkgs.util-linux}/bin/umount ${client.sourceMount}";
       };

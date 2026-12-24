@@ -6,6 +6,10 @@
   ...
 }:
 
+let
+  storage = import ./backup-storage.nix { inherit pkgs lib secrets; };
+  snapraid = storage.guard storage.snapraid [ ];
+in
 {
   # Systemd-boot EFI bootloader
   boot.loader.systemd-boot.enable = true;
@@ -103,6 +107,7 @@
           "dropcacheonclose=true"
           "category.create=epmfs" # Existing path, most free space
         ];
+        depends = map (disk: disk.path) storage.data;
       };
     })
 
@@ -183,11 +188,15 @@
     }
 
     # Bulk storage services (conditional)
-    (lib.mkIf (secrets.diskIds ? bulkData) {
+    (lib.mkIf (secrets.diskIds ? bulkData && secrets.diskIds ? bulkParity) {
       # SnapRAID sync service
       "snapraid-sync" = {
         description = "SnapRAID sync operation";
+        inherit (snapraid) bindsTo;
+        after = snapraid.bindsTo;
         serviceConfig = {
+          ExecStartPre = snapraid.preflight;
+          ExecStartPost = "${pkgs.coreutils}/bin/touch /var/lib/restic/health/snapraid-sync.ok";
           Type = "oneshot";
           ExecStart = "${pkgs.snapraid}/bin/snapraid sync";
         };
@@ -196,7 +205,11 @@
       # SnapRAID scrub service
       "snapraid-scrub" = {
         description = "SnapRAID scrub operation";
+        inherit (snapraid) bindsTo;
+        after = snapraid.bindsTo;
         serviceConfig = {
+          ExecStartPre = snapraid.preflight;
+          ExecStartPost = "${pkgs.coreutils}/bin/touch /var/lib/restic/health/snapraid-scrub.ok";
           Type = "oneshot";
           ExecStart = "${pkgs.snapraid}/bin/snapraid scrub -p 10";
         };
@@ -241,7 +254,7 @@
     }
 
     # Bulk storage timers (conditional)
-    (lib.mkIf (secrets.diskIds ? bulkData) {
+    (lib.mkIf (secrets.diskIds ? bulkData && secrets.diskIds ? bulkParity) {
       "snapraid-sync" = {
         description = "Run SnapRAID sync daily";
         wantedBy = [ "timers.target" ];

@@ -23,7 +23,6 @@ def evaluate(clients, query):
             sshKeys = [ (adminKey + " admin") ];
             storageBoxUser = "test";
             username = "test";
-            backupPassword = "test";
           };
         }).config;
       in """ + query

@@ -3,7 +3,6 @@
   user,
   localRepositoryPath,
   sourceMount,
-  disks,
 }:
 
 let
@@ -24,17 +23,8 @@ pkgs.writeShellApplication {
       [[ -d "$1" && ! -L "$1" && $(stat -c '%u:%g:%a' "$1") == "$2" ]] ||
         fail "Expected directory $1 with UID:GID:mode $2"
     }
-    check_mount() {
-      # Match the entire result. Filtering by type can hide an overmount.
-      [[ $(findmnt -rn -M "$1" -o TARGET,FSTYPE,VFS-OPTIONS | cut -d, -f1) == "$1 $2 rw" ]] ||
-        fail "Expected one writable $2 mount at $1"
-    }
-
-    # MergerFS can start with an ordinary directory on the ephemeral root.
-    check_mount /bulk fuse.mergerfs
-    for disk in ${pkgs.lib.escapeShellArgs disks}; do
-      check_mount "/mnt/$disk" ext4
-    done
+    # ExecStartPre verified the pool and all backing devices. Pin the
+    # directory and check its identity again before binding it.
     cd -P ${backupDir}
     pool=$(stat -c %d .)
     [[ $(pwd -P) == ${backupDir} && $(stat -c %d /bulk) == "$pool" ]] ||

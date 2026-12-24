@@ -39,6 +39,7 @@ bulk-storage usage       # Detailed usage report
 
 - **[Installation](docs/installation/)** - How to set this up
 - **[Configuration](docs/configuration/)** - How to customize it
+- **[Backup operations and review decisions](docs/configuration/README.md#backup-review-decisions)** - Hetzner, maintenance and monitoring
 - **[Technical Details](docs/technical/)** - How it all works
 
 ## 🔍 Key Files

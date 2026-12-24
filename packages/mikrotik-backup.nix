@@ -41,6 +41,7 @@ pkgs.writeShellApplication {
   text = ''
     set -euo pipefail
 
+    umask 077
     ROUTER_NAME="${routerName}"
     BACKUP_DIR="${backupDir}"
     ROUTER_IP="${routerIP}"
@@ -113,8 +114,9 @@ pkgs.writeShellApplication {
       BINARY_SIZE=$(stat -c %s "$BINARY_FILE")
       echo "[$ROUTER_NAME] Binary backup completed: $BINARY_FILE ($BINARY_SIZE bytes)"
     else
-      echo "[$ROUTER_NAME] Warning: Binary backup file is empty or download failed"
+      echo "[$ROUTER_NAME] Error: Binary backup file is empty or download failed"
       rm -f "$TEMP_BINARY"
+      exit 1
     fi
 
     # Keep only last N days of backups

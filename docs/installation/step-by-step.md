@@ -193,6 +193,30 @@ sudo vi /mnt/persist/etc/secrets/config/secrets.nix
 - Set SSH private key filename (generated locally, for access to e.g. github)
 - Generate ZFS host ID: `head -c 8 /etc/machine-id`
 
+### Shared Restic password
+
+On a fresh installation, store the existing shared Restic password as one unquoted line in the file below. Use the same value as the backup clients. Keep the password out of the Nix configuration. For an existing host, follow the [live upgrade procedure](../configuration/README.md#shared-restic-password) instead.
+
+```bash
+sudo install -d -o root -g root -m 0700 /mnt/persist/etc/secrets/restic
+sudo touch /mnt/persist/etc/secrets/restic/password
+sudo chmod 0600 /mnt/persist/etc/secrets/restic/password
+sudo vi -n /mnt/persist/etc/secrets/restic/password
+```
+
+### Backrest repository list
+
+Before the first build, restore `/mnt/persist/etc/secrets/config/backrest-repos.json`
+or create it with the [repository list format](../configuration/README.md#backrest-repository-list).
+Include at least one existing repository. Use its own Restic ID for each location.
+
+```bash
+sudo touch /mnt/persist/etc/secrets/config/backrest-repos.json
+sudo chown root:root /mnt/persist/etc/secrets/config/backrest-repos.json
+sudo chmod 0600 /mnt/persist/etc/secrets/config/backrest-repos.json
+sudo vi -n /mnt/persist/etc/secrets/config/backrest-repos.json
+```
+
 ### Create Password Hash Files
 ```bash
 # Create password directory

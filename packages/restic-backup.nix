@@ -1,19 +1,4 @@
-# Restic Backup Script
-#
-# Purpose: Automated Restic backup with cleanup and logging
-#
-# Features:
-# - Stale-lock cleanup and initialization of missing repositories
-# - Comprehensive logging with timestamps
-# - Configurable retention policy
-# - Weekly integrity checks
-# - Proper error handling
-# - Fully configurable paths, excludes, and retention
-#
-# Usage:
-# - Runs automatically via systemd timer
-# - Manual execution: sudo restic-backup
-# - Logs: journalctl -u restic-backup
+# Use systemctl start restic-backup.service so dependencies and locking apply.
 
 {
   pkgs,
@@ -23,12 +8,9 @@
   excludePatterns,
   postgresDataDirs,
   backupTag,
-  keepDaily,
-  keepWeekly,
-  keepMonthly,
-  enableWeeklyCheck,
   logDir,
   cacheDir,
+  successStamp,
 }:
 
 pkgs.writeShellApplication {
@@ -80,7 +62,7 @@ pkgs.writeShellApplication {
 
     # Perform backup
     echo "Creating backup snapshot..."
-    restic backup \
+    restic --retry-lock 30m backup \
       --verbose \
       --tag "${backupTag}" \
       "''${pg_excludes[@]}" \
@@ -89,37 +71,8 @@ pkgs.writeShellApplication {
       } \
       ${builtins.concatStringsSep " \\\n      " (map (path: ''"${path}"'') backupPaths)}
 
+    touch "${successStamp}"
     echo "Backup snapshot created successfully"
-
-    # Cleanup old snapshots
-    echo "Cleaning up old snapshots..."
-    restic forget \
-      --verbose \
-      --tag "${backupTag}" \
-      --keep-daily ${toString keepDaily} \
-      --keep-weekly ${toString keepWeekly} \
-      --keep-monthly ${toString keepMonthly} \
-      --prune
-
-    echo "Snapshot cleanup completed"
-
-    ${
-      if enableWeeklyCheck then
-        ''
-          # Weekly integrity check (run on Mondays)
-          if [ "$(date +%u)" -eq "1" ]; then
-            echo "Running weekly repository integrity check..."
-            if restic check --verbose; then
-              echo "Repository integrity check passed"
-            else
-              echo "WARNING: Repository integrity check failed!"
-              exit 1
-            fi
-          fi
-        ''
-      else
-        "# Weekly integrity check disabled"
-    }
 
     echo "----------------------------------------"
     echo "Restic backup completed successfully at $(date)"

@@ -43,6 +43,25 @@ To import Home Assistant OS on the LAN bridge **`br0`**, use the commands in **[
 ### Ephemeral CI runners (libvirt)
 Disposable GitHub Actions runners on an isolated NAT network: **[CI runner platform](ci-runner.md)**.
 
+### Backup review decisions
+
+The owner confirmed these decisions on 2026-12-24 and 2026-12-25. Treat them as settled in future backup reviews.
+
+- **Hetzner automatic Storage Box snapshots are enabled.** The owner manages them in Hetzner Console, outside this repository. Storage Box snapshots and Restic snapshot retention are separate.
+- **One shared Restic password is permanent policy.** The server, media, clients, Hetzner copies and Backrest use the same password. Do not propose or implement separate repository passwords (2B).
+- **SSH key reuse is intentional.** One SFTP client may share the administrator key. The administrator login retains its full privileges. The SFTP restrictions apply to the backup login only. Do not propose a separate administrator and backup key again.
+- **Monitoring stays on the server.** The owner accepts that a complete outage can silence Telegram alerts. An external heartbeat is deliberately out of scope.
+
+### Shared Restic password
+
+All server-side Restic jobs and Backrest use `/etc/secrets/restic/password`. The file contains one line with the existing password, with no variable name or shell quotes. Root owns both the directory (0700) and file (0600). The existing `/etc/secrets` persistence mapping keeps the file under `/persist`. Nix generates only a path reference. Replication uses that same file for source and destination.
+
+For the **first upgrade** from the old configuration, use a live `rbt` or `rb` before rebooting. While the previous `/etc/restic/environment` still exists, activation checks it against the previous Backrest password files and copies the shared value into persistent storage before replacing `/etc`. A mismatch, insecure permissions or a conflicting destination stops activation. The migration never overwrites a password. It leaves client and repository keys unchanged.
+
+A boot-only upgrade on the ephemeral root may lack the old files. In that case provision the existing shared value in the persistent path before booting the new generation. A fresh install also requires [manual provisioning](../installation/step-by-step.md#shared-restic-password). The jobs fail if their credential file is missing or has unsafe ownership or permissions.
+
+The private Nix configuration no longer needs `backupPassword` or `backrestRepos`. Earlier Nix generations may still contain the original generated password files. Migration does not purge historical copies.
+
 ### Restic backups over SFTP
 
 Add a client in `/etc/secrets/config/secrets.nix` using the [template](../../secrets.nix.template).
@@ -52,15 +71,50 @@ can reuse an administrator key. Changing `repository` does not move existing bac
 
 Run `rbt`, check that `ls /` over SFTP shows only `repo`, then run `rb`.
 Use `sftp:restic-office@192.168.10.7:/repo` with the shared Restic password.
-Initialize only new repositories. An existing repository must belong to the
+Manually initialize new local repositories and any new Hetzner destination before enabling replication. Scheduled jobs fail when a repository is missing. An existing local repository must belong to the
 client account and group, with mode `0700` on its top-level directory.
 
 Tag snapshots with the repository name or set `backupTag` to match the client.
 Set `offsite = true;` to copy the latest tagged snapshot to Hetzner each day.
-Retention is 7 daily, 4 weekly and 6 monthly.
+Hetzner retention is 7 daily, 4 weekly and 6 monthly. Each client owns local retention.
 
 To rotate the key, replace it and rebuild. Set it to `null` and rebuild to block
 new logins. Use `sudo loginctl terminate-user restic-office` to close active sessions.
+
+### Backrest repository list
+
+Edit `/etc/secrets/config/backrest-repos.json` (root:root, 0600) to change the
+repository list. This file is persisted and included in the server backup.
+The rebuild requires a nonempty JSON array. Each object must have exactly three
+fields, each unique across the list. Replace the example GUIDs with the actual
+repository IDs before rebuilding.
+
+```json
+[
+  {
+    "id": "desktop-office",
+    "uri": "/bulk/backup/desktop-office",
+    "guid": "<local repository ID>"
+  },
+  {
+    "id": "desktop-office-offsite",
+    "uri": "sftp:user@host.example.com:./desktop-office",
+    "guid": "<offsite repository ID>"
+  }
+]
+```
+
+Look up the 64-character hexadecimal ID separately for each local and SFTP URI.
+
+```bash
+sudo restic --no-lock --no-cache --password-file /etc/secrets/restic/password \
+  -r '<uri>' cat config --json | jq -r .id
+```
+
+Nix includes repository metadata in the Nix store. Keep credentials out of the
+JSON and URIs. Backrest uses the shared password file automatically. Run `rb`
+to apply list changes. NixOS preserves the existing Backrest users and restarts
+Backrest when the generated list changes. Listing a repository schedules no jobs.
 
 ### Hetzner uploads
 
@@ -73,6 +127,32 @@ find the PID with `sudo lslocks | grep restic-hetzner` and run `systemctl status
 Grafana alerts via Telegram on failures, snapshots older than `maxSnapshotAgeHours`
 (default 72), a missed copy (30 hours) or a mirror lagging by 36 hours.
 Check `journalctl -u restic-freshness -u 'restic-sftp-office-*'` for details.
+
+### Storage checks and weekly maintenance
+
+MergerFS depends on every configured data disk. Before backup work, the relevant service checks the host mount table against expected filesystem types, disk identities, ZFS datasets and write access. SnapRAID also requires the parity disk. A missing, redirected or wrongly mounted required directory stops the job. Inspect the failed unit and its mount dependencies before retrying. Do not initialize a replacement repository to clear a failure.
+
+Daily backups and copies do no pruning. The server copy starts on local backup success. Each repository has its own persistent `restic-maintenance-*.timer` with a 10:00–10:30 local start window. Remote maintenance shares the upload lock. All jobs check repository structure weekly, including on weeks when they also read data.
+
+| Day | Repository | Data read | Retention (daily / weekly / monthly) |
+| --- | --- | --- | --- |
+| Monday | Server local | Full about every four weeks | 10 / 10 / 24 |
+| Tuesday | Server Hetzner | Full about every four weeks | 7 / 4 / 12 |
+| Wednesday | Media Hetzner | Next 1/52 each week | 7 / 4 / 6 |
+| Thursday | Monitored clients local | Next 1/12 about every four weeks | Client-managed |
+| Friday | Mirrored clients Hetzner | Next 1/12 about every four weeks | 7 / 4 / 6 |
+
+The first run reads the full server repository or first subset. The cursor advances only after a successful check. Changing pack sets mean rotating subsets approximate a yearly pass. The server runs retention only after a successful check and a matching snapshot ID recorded within 36 hours. Both server repositories use the verified remote copy ID. A skipped or failed prune leaves its success timestamp unchanged. On initial deployment the first daily jobs must populate the new ID files before retention can proceed.
+
+### Backup alerts
+
+`restic-freshness` publishes textfile metrics for Prometheus every 15 minutes. Grafana in the homelab repository routes alerts through the existing Telegram policy. Deploy the host metrics before loading the updated rules. Check `journalctl -u restic-freshness` and the affected unit if a probe fails.
+
+- Server local snapshots and individual database dumps have a 30-hour limit. Server and media Hetzner snapshots have a 36-hour limit. Job completion and actual tagged snapshot age are checked separately.
+- A MikroTik backup needs matching nonempty text and binary files within 8 days. SnapRAID sync and scrub need success within 36 hours and 9 days respectively.
+- Weekly checks and pruning are overdue after 9 days. Data reads are overdue after 36 days, or 9 days for media. New job timestamps have one interval of grace. Existing snapshots and dump files are checked immediately.
+- Monitor missing timers, unhealthy mounts, ZFS pools and capacity at 85% and 95%. Hetzner capacity uses [SFTP df](https://docs.hetzner.com/storage/storage-box/available-disk-space/) with the existing connection. A failed capacity query produces its own alert.
+- Job timestamps and rotation state live under `/var/lib/restic/health`. Client copy state stays under `/var/lib/restic`. Both persist across reboots.
 
 ### Database backups
 

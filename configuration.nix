@@ -91,6 +91,7 @@ in
 
   # Pass secrets to modules
   _module.args.secrets = secrets;
+  _module.args.backrestRepos = lib.importJSON /etc/secrets/config/backrest-repos.json;
 
   # Very dangerous to change, read docs before touching this variable
   system.stateVersion = "25.05";

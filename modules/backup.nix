@@ -7,6 +7,40 @@
 }:
 
 let
+  # Only paths enter the Nix store. Keep the shared password outside Nix evaluation.
+  passwordFile = "/etc/secrets/restic/password";
+  passwordTool = "${pkgs.python3}/bin/python3 -I ${../packages/restic-password.py}";
+  passwordCheck = "${passwordTool} ${passwordFile}";
+  withPassword =
+    _: service:
+    service
+    // {
+      environment = (service.environment or { }) // {
+        RESTIC_PASSWORD_FILE = passwordFile;
+      };
+      serviceConfig = (service.serviceConfig or { }) // {
+        ExecStartPre = [ passwordCheck ] ++ lib.toList (service.serviceConfig.ExecStartPre or [ ]);
+      };
+    };
+
+  storage = import ./backup-storage.nix { inherit pkgs lib secrets; };
+  protect =
+    mounts: paths: service:
+    let
+      check = storage.guard mounts paths;
+    in
+    service
+    // {
+      bindsTo = (service.bindsTo or [ ]) ++ check.bindsTo;
+      after = (service.after or [ ]) ++ check.bindsTo;
+      serviceConfig = service.serviceConfig // {
+        ExecStartPre = check.preflight;
+      };
+    };
+  healthDir = "${backupConfig.cacheDir}/health";
+  localStamp = "${healthDir}/server-local.ok";
+  serverCopyStamp = "${healthDir}/server-hetzner.ok";
+  mediaStamp = "${healthDir}/media-hetzner.ok";
   appdata = "/containers/homelab/appdata";
   dumpDir = "${appdata}/database-dumps";
 
@@ -109,7 +143,6 @@ let
     keepMonthly = 24;
 
     # System preferences
-    enableWeeklyCheck = true; # Run integrity checks on Mondays
     logDir = "/var/log/restic"; # Where to store backup logs
     cacheDir = "/var/lib/restic"; # Where to store Restic cache
 
@@ -226,13 +259,11 @@ let
     storageBox
     // {
       remoteRepositoryPath = mediaBackupConfig.repositoryPath;
+      successStamp = mediaStamp;
       inherit (mediaBackupConfig)
         backupPaths
         excludePatterns
         backupTag
-        keepDaily
-        keepWeekly
-        keepMonthly
         ;
       inherit (backupConfig) logDir cacheDir;
     }
@@ -258,7 +289,7 @@ let
     localRepositoryPath = backupConfig.repositoryPath;
     remoteRepositoryPath = backupConfig.offsite.repositoryPath;
     inherit (backupConfig) backupTag;
-    inherit (backupConfig.offsite) keepDaily keepWeekly keepMonthly;
+    successStamp = serverCopyStamp;
   };
 
   # Keep flock as the visible lock holder. Start the execution timeout only
@@ -309,7 +340,6 @@ let
     serviceConfig = {
       Type = "oneshot";
       ExecStart = withHetznerLock command;
-      EnvironmentFile = "/etc/restic/environment";
       User = "root";
       Group = "root";
       PrivateTmp = true;
@@ -326,7 +356,7 @@ let
   mirrorServices = lib.mapAttrs' (
     _: client:
     let
-      copy = offsiteCopy (clientRetention // clientSource client);
+      copy = offsiteCopy (clientSource client);
       service =
         hetznerService "Copy ${client.repository} Restic repo to Hetzner Storage Box"
           "${copy}/bin/restic-offsite-copy"
@@ -337,11 +367,14 @@ let
       // {
         bindsTo = [ client.mountUnit ];
         after = service.after ++ [ client.mountUnit ];
+        serviceConfig = service.serviceConfig // {
+          ExecStartPre = (storage.guard storage.bulk [ client.localRepositoryPath ]).preflight;
+        };
       }
     )
   ) mirrors;
 
-  dailyTimer = time: description: {
+  calendarTimer = time: description: {
     inherit description;
     wantedBy = [ "timers.target" ];
     timerConfig = {
@@ -351,11 +384,220 @@ let
     };
   };
 
-  mirrorTimers = lib.mapAttrs (_: service: dailyTimer "05:00" service.description) mirrorServices;
+  mirrorTimers = lib.mapAttrs (_: service: calendarTimer "05:00" service.description) mirrorServices;
 
+  policy = cfg: { inherit (cfg) keepDaily keepWeekly keepMonthly; };
+  # Stagger the larger reads. Every data check also runs the metadata check.
+  repositories = {
+    server-local = {
+      path = backupConfig.repositoryPath;
+      tag = backupConfig.backupTag;
+      schedule = "Mon 10:00";
+      retention = policy backupConfig;
+      # Protect the local snapshot until its remote copy was verified.
+      successStamp = serverCopyStamp;
+      parts = 1;
+    };
+    server-hetzner = {
+      path = backupConfig.offsite.repositoryPath;
+      tag = backupConfig.backupTag;
+      schedule = "Tue 10:00";
+      retention = policy backupConfig.offsite;
+      successStamp = serverCopyStamp;
+      parts = 1;
+      ssh = sshCommand;
+    };
+    media-hetzner = {
+      path = mediaBackupConfig.repositoryPath;
+      tag = mediaBackupConfig.backupTag;
+      schedule = "Wed 10:00";
+      retention = policy mediaBackupConfig;
+      successStamp = mediaStamp;
+      parts = 52;
+      ssh = sshCommand;
+    };
+  }
+  // lib.mapAttrs' (
+    name: client:
+    lib.nameValuePair "client-${name}-local" {
+      path = client.sourceMount;
+      bindSource = client.localRepositoryPath;
+      inherit (client) mountUnit;
+      schedule = "Thu 10:00";
+      parts = 12;
+    }
+  ) monitored
+  // lib.mapAttrs' (
+    name: client:
+    lib.nameValuePair "client-${name}-hetzner" {
+      path = client.remoteRepositoryPath;
+      tag = client.backupTag;
+      schedule = "Fri 10:00";
+      retention = clientRetention;
+      inherit (client) successStamp;
+      parts = 12;
+      ssh = sshCommand;
+    }
+  ) mirrors;
+
+  maintenance = lib.mapAttrs (
+    name: repo:
+    repo
+    // {
+      state = "${healthDir}/${name}";
+      dataDays = if repo.parts == 52 then 0 else 26;
+    }
+  ) repositories;
+
+  maintenanceServices = lib.mapAttrs' (
+    name: job:
+    let
+      remote = job ? ssh;
+      description =
+        "Check Restic repository ${name}" + lib.optionalString (job ? retention) " and apply retention";
+      spec = pkgs.writeText "restic-${name}.json" (builtins.toJSON job);
+      command = "${pkgs.python3}/bin/python3 -I -u ${../packages/restic-maintenance.py} ${spec}";
+      local = protect storage.bulk [ (job.bindSource or job.path) ] {
+        inherit description;
+        bindsTo = lib.optional (job ? mountUnit) job.mountUnit;
+        after = lib.optional (job ? mountUnit) job.mountUnit;
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = command;
+          PrivateTmp = true;
+          ProtectHome = true;
+          ProtectSystem = "strict";
+          ReadWritePaths = [
+            job.path
+            backupConfig.cacheDir
+          ];
+        };
+      };
+      service = if remote then hetznerService description command [ ] else local;
+    in
+    lib.nameValuePair "restic-maintenance-${name}" (
+      service
+      // {
+        path = [
+          pkgs.restic
+          pkgs.openssh
+        ];
+        environment.RESTIC_CACHE_DIR = backupConfig.cacheDir;
+        serviceConfig = service.serviceConfig // {
+          TimeoutStartSec = if remote then "22h 5min" else "12h";
+        };
+      }
+    )
+  ) maintenance;
+  maintenanceTimers = lib.mapAttrs' (
+    name: job:
+    lib.nameValuePair "restic-maintenance-${name}" (
+      calendarTimer job.schedule maintenanceServices."restic-maintenance-${name}".description
+    )
+  ) maintenance;
+
+  # All stamps live on persistent storage. Allow a new job one full interval
+  # to run before reporting a missing result. A missing snapshot has no grace.
+  ageChecks = {
+    server-local = {
+      path = localStamp;
+      hours = 30;
+    };
+    server-hetzner = {
+      path = serverCopyStamp;
+      hours = 36;
+    };
+    media-hetzner = {
+      path = mediaStamp;
+      hours = 36;
+    };
+  }
+  // lib.optionalAttrs (secrets.diskIds ? bulkParity) {
+    snapraid-sync = {
+      path = "${healthDir}/snapraid-sync.ok";
+      hours = 36;
+    };
+    snapraid-scrub = {
+      path = "${healthDir}/snapraid-scrub.ok";
+      hours = 216;
+    };
+  }
+  // lib.listToAttrs (
+    map (
+      db:
+      lib.nameValuePair "dump-${db.name}" {
+        path = db.outputPath;
+        hours = 30;
+        grace = false;
+      }
+    ) (backupConfig.sqliteDumps ++ backupConfig.postgresDumps)
+  )
+  // lib.concatMapAttrs (
+    name: job:
+    {
+      "check-${name}" = {
+        path = "${job.state}.check";
+        hours = 216;
+      };
+      "data-${name}" = {
+        path = "${job.state}.data";
+        hours = if job.dataDays == 0 then 216 else 36 * 24;
+      };
+    }
+    // lib.optionalAttrs (job ? retention) {
+      "prune-${name}" = {
+        path = "${job.state}.prune";
+        hours = 216;
+      };
+    }
+  ) maintenance;
+
+  sshCommand = "ssh ${storageBox.sshUser}@${storageBox.sshHost} -p ${toString storageBox.sshPort} -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 -s sftp";
   freshnessConfig = pkgs.writeText "restic-clients.json" (
     builtins.toJSON {
-      sshCommand = "ssh ${storageBox.sshUser}@${storageBox.sshHost} -p ${toString storageBox.sshPort} -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 -s sftp";
+      inherit sshCommand healthDir ageChecks;
+      sftp = [
+        "sftp"
+        "-b"
+        "-"
+        "-P"
+        (toString storageBox.sshPort)
+        "-oStrictHostKeyChecking=yes"
+        "-oConnectTimeout=15"
+        "${storageBox.sshUser}@${storageBox.sshHost}"
+      ];
+      snapshots =
+        lib.mapAttrs
+          (name: hours: {
+            inherit hours;
+            inherit (repositories.${name}) path tag;
+            remote = repositories.${name} ? ssh;
+          })
+          {
+            server-local = 30;
+            server-hetzner = 36;
+            media-hetzner = 36;
+          };
+      routers = builtins.attrNames (secrets.mikrotikRouterIP or { });
+      expectedUnits = [
+        "restic-backup.timer"
+        "restic-media-backup.timer"
+        "restic-freshness.timer"
+      ]
+      ++ map (name: "${name}.timer") (builtins.attrNames maintenanceTimers)
+      ++ map (name: "mikrotik-backup-${name}.timer") (
+        builtins.attrNames (secrets.mikrotikRouterIP or { })
+      )
+      ++ lib.optionals (secrets.diskIds ? bulkParity) [
+        "snapraid-sync.timer"
+        "snapraid-scrub.timer"
+      ];
+      storageProbe = [
+        "${pkgs.python3}/bin/python3"
+        "-I"
+        "${../packages/backup-storage.py}"
+        "${pkgs.writeText "backup-inventory.json" (builtins.toJSON storage.inventory)}"
+      ];
       clients = lib.mapAttrsToList (
         _: client:
         clientSource client
@@ -373,10 +615,7 @@ let
     excludePatterns = backupConfig.excludePatterns;
     postgresDataDirs = map (db: db.dataDir) backupConfig.postgresDumps;
     backupTag = backupConfig.backupTag;
-    keepDaily = backupConfig.keepDaily;
-    keepWeekly = backupConfig.keepWeekly;
-    keepMonthly = backupConfig.keepMonthly;
-    enableWeeklyCheck = backupConfig.enableWeeklyCheck;
+    successStamp = localStamp;
     logDir = backupConfig.logDir;
     cacheDir = backupConfig.cacheDir;
   };
@@ -404,18 +643,25 @@ in
   # Create directories for Restic backups
   systemd.tmpfiles.rules = [
     "f ${hetznerLock} 0600 root root -"
+    "d ${healthDir} 0700 root root -"
     "d ${dumpDir} 0700 root root -"
     "d ${backupConfig.logDir} 0755 root root -"
     "d ${backupConfig.cacheDir} 0700 root root -"
   ];
 
-  # Environment file for Restic password
-  environment.etc."restic/environment" = {
+  _module.args.resticCredential = { inherit passwordFile passwordCheck; };
+
+  # On a live upgrade the previous generated files disappear during setup-etc.
+  # Preserve the shared value first, directly on the persistent filesystem.
+  system.activationScripts.resticPassword = {
+    deps = [ "specialfs" ];
     text = ''
-      RESTIC_PASSWORD=${secrets.backupPassword}
+      if [ -e /etc/restic/environment ]; then
+        ${passwordTool} /persist${passwordFile} /etc/restic || exit 1
+      fi
     '';
-    mode = "0600";
   };
+  system.activationScripts.etc.deps = [ "resticPassword" ];
 
   # Log rotation for backup logs
   services.logrotate.settings.restic = {
@@ -429,68 +675,82 @@ in
     create = "644 root root";
   };
 
-  systemd.services = mirrorServices // {
-    restic-freshness.environment.RESTIC_CLIENTS = toString freshnessConfig;
+  systemd.services =
+    lib.mapAttrs withPassword (
+      mirrorServices
+      // maintenanceServices
+      // {
+        restic-freshness.environment.RESTIC_CLIENTS = toString freshnessConfig;
 
-    # Restic starts this oneshot synchronously. A failed dump is visible to
-    # Grafana independently, so it cannot block unrelated offsite backups.
-    restic-database-dumps = {
-      description = "Create and validate SQLite and PostgreSQL backups";
-      after = [ "local-fs.target" ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${preBackupDumpsPackage}/bin/pre-backup-dumps";
-        TimeoutStartSec = "30min";
-        UMask = "0077";
-        ProtectSystem = "strict";
-        ProtectHome = "read-only";
-        PrivateTmp = true;
-        # SQLite opens sources read-only but may need to create -shm and
-        # -wal files. A missing source directory must not block other dumps.
-        ReadWritePaths = [
-          dumpDir
-        ]
-        ++ lib.unique (map (db: "-${builtins.dirOf db.path}") backupConfig.sqliteDumps);
+        # Systemd service for Restic backup using the package
+        restic-backup =
+          protect storage.server (backupConfig.backupPaths ++ [ backupConfig.repositoryPath ])
+            {
+              description = "Restic scheduled backup service";
+              after = [ "local-fs.target" ]; # Wait for /bulk to be mounted
+              unitConfig = {
+                OnSuccess = "restic-offsite-copy.service"; # Chain offsite copy on success
+              };
+              serviceConfig = {
+                Type = "oneshot";
+                TimeoutStartSec = "12h";
+                ExecStart = "${resticBackupPackage}/bin/restic-backup";
+                User = "root";
+                Group = "root";
+                PrivateTmp = true;
+                ProtectHome = "read-only";
+                ProtectSystem = "strict";
+                ReadWritePaths = [
+                  backupConfig.repositoryPath
+                  backupConfig.logDir
+                  backupConfig.cacheDir
+                ];
+              };
+            };
+
+        restic-offsite-copy = protect storage.bulk [ backupConfig.repositoryPath ] (
+          hetznerService "Copy Restic snapshots to Hetzner Storage Box"
+            "${resticOffsiteCopyPackage}/bin/restic-offsite-copy"
+            [ backupConfig.repositoryPath ]
+        );
+
+        restic-media-backup = protect storage.bulk mediaBackupConfig.backupPaths (
+          hetznerService "Restic media backup to Hetzner Storage Box"
+            "${resticMediaBackupPackage}/bin/restic-media-backup"
+            [ ]
+        );
+      }
+    )
+    // {
+      # Restic starts this oneshot synchronously. A failed dump is visible to
+      # Grafana independently, so it cannot block unrelated offsite backups.
+      restic-database-dumps = protect storage.server [ appdata ] {
+        description = "Create and validate SQLite and PostgreSQL backups";
+        after = [ "local-fs.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${preBackupDumpsPackage}/bin/pre-backup-dumps";
+          TimeoutStartSec = "30min";
+          UMask = "0077";
+          ProtectSystem = "strict";
+          ProtectHome = "read-only";
+          PrivateTmp = true;
+          # SQLite opens sources read-only but may need to create -shm and
+          # -wal files. A missing source directory must not block other dumps.
+          ReadWritePaths = [
+            dumpDir
+          ]
+          ++ lib.unique (map (db: "-${builtins.dirOf db.path}") backupConfig.sqliteDumps);
+        };
       };
+
     };
 
-    # Systemd service for Restic backup using the package
-    restic-backup = {
-      description = "Restic scheduled backup service";
-      after = [ "local-fs.target" ]; # Wait for /bulk to be mounted
-      unitConfig = {
-        OnSuccess = "restic-offsite-copy.service"; # Chain offsite copy on success
-      };
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${resticBackupPackage}/bin/restic-backup";
-        EnvironmentFile = "/etc/restic/environment";
-        User = "root";
-        Group = "root";
-        PrivateTmp = true;
-        ProtectHome = "read-only";
-        ProtectSystem = "strict";
-        ReadWritePaths = [
-          backupConfig.repositoryPath
-          backupConfig.logDir
-          backupConfig.cacheDir
-        ];
-      };
+  systemd.timers =
+    mirrorTimers
+    // maintenanceTimers
+    // {
+      restic-backup = calendarTimer "04:00" "Daily Restic backup";
+      restic-media-backup = calendarTimer "04:30" "Daily media backup to Hetzner";
     };
-
-    restic-offsite-copy =
-      hetznerService "Copy Restic snapshots to Hetzner Storage Box"
-        "${resticOffsiteCopyPackage}/bin/restic-offsite-copy"
-        [ backupConfig.repositoryPath ];
-
-    restic-media-backup =
-      hetznerService "Restic media backup to Hetzner Storage Box"
-        "${resticMediaBackupPackage}/bin/restic-media-backup"
-        [ ];
-  };
-
-  systemd.timers = mirrorTimers // {
-    restic-backup = dailyTimer "04:00" "Daily Restic backup";
-    restic-media-backup = dailyTimer "04:30" "Daily media backup to Hetzner";
-  };
 }

@@ -7,6 +7,7 @@
 }:
 
 let
+  storage = import ./backup-storage.nix { inherit pkgs lib secrets; };
   # Shared defaults for all routers
   commonDefaults = {
     routerUser = "admin";
@@ -16,10 +17,14 @@ let
 
   # Generate router configs from secrets.ipRouter
   # To add a new router, just add an entry to ipRouter in secrets.nix
-  routers = lib.mapAttrs (name: ip: commonDefaults // {
-    backupDir = "/bulk/mikrotik/${name}";
-    routerIP = ip;
-  }) secrets.mikrotikRouterIP;
+  routers = lib.mapAttrs (
+    name: ip:
+    commonDefaults
+    // {
+      backupDir = "/bulk/mikrotik/${name}";
+      routerIP = ip;
+    }
+  ) secrets.mikrotikRouterIP;
 
   # Build a backup package for a specific router
   mkBackupPackage =
@@ -36,34 +41,43 @@ let
     };
 
   # Generate a systemd service for a router
-  mkService = name: cfg: {
-    name = "mikrotik-backup-${name}";
-    value = {
-      description = "Export MikroTik RouterOS configuration backup (${name})";
-      after = [
-        "local-fs.target"
-        "network-online.target"
-      ];
-      wants = [ "network-online.target" ];
+  mkService =
+    name: cfg:
+    let
+      check = storage.guard storage.bulk [ cfg.backupDir ];
+    in
+    {
+      name = "mikrotik-backup-${name}";
+      value = {
+        description = "Export MikroTik RouterOS configuration backup (${name})";
+        inherit (check) bindsTo;
+        after = check.bindsTo ++ [
+          "local-fs.target"
+          "network-online.target"
+        ];
+        wants = [ "network-online.target" ];
 
-      serviceConfig = {
-        Type = "oneshot";
-        User = secrets.username;
-        Group = "users";
-        ExecStart = "${mkBackupPackage name cfg}/bin/mikrotik-backup-${name}";
+        serviceConfig = {
+          Type = "oneshot";
+          # Only the fixed host mount check needs access to PID 1's mount table.
+          ExecStartPre = "+${check.preflight}";
+          TimeoutStartSec = "15min";
+          User = secrets.username;
+          Group = "users";
+          ExecStart = "${mkBackupPackage name cfg}/bin/mikrotik-backup-${name}";
 
-        # Security hardening
-        PrivateTmp = true;
-        ProtectSystem = "strict";
-        ReadWritePaths = [ cfg.backupDir ];
-        NoNewPrivileges = true;
+          # Security hardening
+          PrivateTmp = true;
+          ProtectSystem = "strict";
+          ReadWritePaths = [ cfg.backupDir ];
+          NoNewPrivileges = true;
 
-        # Logging
-        StandardOutput = "journal";
-        StandardError = "journal";
+          # Logging
+          StandardOutput = "journal";
+          StandardError = "journal";
+        };
       };
     };
-  };
 
   # Generate a systemd timer for a router
   mkTimer = name: _cfg: {

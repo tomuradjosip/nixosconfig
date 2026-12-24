@@ -118,7 +118,7 @@ in
 
   # backup.nix supplies the same repository names and tags used by the copy jobs.
   systemd.services.restic-freshness = {
-    description = "Check local and Hetzner client snapshots for Grafana";
+    description = "Check backup freshness, storage and maintenance for Grafana";
     after = [
       "local-fs.target"
       "network-online.target"
@@ -126,18 +126,18 @@ in
     wants = [ "network-online.target" ];
     path = [
       pkgs.restic
+      config.boot.zfs.package
       pkgs.openssh
     ];
     serviceConfig = {
       Type = "oneshot";
-      EnvironmentFile = "/etc/restic/environment";
       ExecStart = "${pkgs.python3}/bin/python3 -I -u ${../packages/restic-freshness.py} ${textfileDir}";
       StateDirectory = "node_exporter_textfile";
       ProtectSystem = "strict";
       ProtectHome = "read-only";
       PrivateTmp = true;
       ReadWritePaths = [ "/var/lib/restic" ];
-      TimeoutStartSec = "12min";
+      TimeoutStartSec = "20min";
     };
   };
 

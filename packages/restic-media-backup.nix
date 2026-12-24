@@ -1,18 +1,4 @@
-# Restic Media Backup Script
-#
-# Purpose: Back up media files directly to a remote Hetzner Storage Box
-#
-# Features:
-# - Backs up directly to remote repo (no local repo)
-# - Stale-lock cleanup and initialization of missing repositories
-# - Configurable retention policy
-# - Comprehensive logging with timestamps
-# - Proper error handling
-#
-# Usage:
-# - Runs automatically via systemd timer
-# - Manual execution: sudo restic-media-backup
-# - Logs: journalctl -u restic-media-backup
+# Use systemctl start restic-media-backup.service so dependencies and locking apply.
 
 {
   pkgs,
@@ -24,11 +10,9 @@
   backupPaths,
   excludePatterns,
   backupTag,
-  keepDaily,
-  keepWeekly,
-  keepMonthly,
   logDir,
   cacheDir,
+  successStamp,
 }:
 
 pkgs.writeShellApplication {
@@ -38,6 +22,7 @@ pkgs.writeShellApplication {
     restic
     openssh
     coreutils
+    jq
   ];
 
   text = ''
@@ -72,29 +57,20 @@ pkgs.writeShellApplication {
 
     # Perform backup directly to remote repo
     echo "Creating backup snapshot..."
-    restic backup \
-      --verbose \
+    snapshot=$(restic --retry-lock 30m backup --json \
       --repo "$REMOTE_REPO" \
       -o sftp.command="$SFTP_CMD" \
       --tag "${backupTag}" \
       ${
         builtins.concatStringsSep " \\\n      " (map (pattern: ''--exclude="${pattern}"'') excludePatterns)
       } \
-      ${builtins.concatStringsSep " \\\n      " (map (path: ''"${path}"'') backupPaths)}
-
+      ${builtins.concatStringsSep " \\\n      " (map (path: ''"${path}"'') backupPaths)} |
+        jq -er 'select(.message_type=="summary") | .snapshot_id // empty')
+    [[ $snapshot =~ ^[0-9a-f]{64}$ ]] || { echo "Missing media snapshot ID" >&2; exit 1; }
+    printf '%s\n' "$snapshot" > "${successStamp}.tmp"
+    mv -f "${successStamp}.tmp" "${successStamp}"
+    echo "Media snapshot $snapshot"
     echo "Backup snapshot created successfully"
-
-    # Cleanup old snapshots
-    echo "Cleaning up old remote snapshots..."
-    restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" forget \
-      --verbose \
-      --tag "${backupTag}" \
-      --keep-daily ${toString keepDaily} \
-      --keep-weekly ${toString keepWeekly} \
-      --keep-monthly ${toString keepMonthly} \
-      --prune
-
-    echo "Remote snapshot cleanup completed"
 
     echo "----------------------------------------"
     echo "Media backup completed successfully at $(date)"

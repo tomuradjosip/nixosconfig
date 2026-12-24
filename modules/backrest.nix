@@ -1,11 +1,13 @@
 # Backrest: Web UI for browsing and restoring restic repositories.
-# Repos are defined in secrets.backrestRepos (id, uri, password, guid). The user
-# must obtain guid manually via `restic -r <uri> cat config --json` (use the "id" field).
+# Repos come from /etc/secrets/config/backrest-repos.json (id, uri, guid).
+# Use the "id" from `restic -r <uri> cat config --json` for each repository's guid.
 # /etc/backrest is persisted so UI auth (users) is preserved across reboot; an activation
 # script merges instance and repos from Nix into existing config without wiping auth.
 
 {
   config,
+  backrestRepos,
+  resticCredential,
   pkgs,
   lib,
   secrets,
@@ -13,14 +15,40 @@
 }:
 
 let
-  repos = secrets.backrestRepos or [ ];
+  # Reject empty lists and accidental credential fields before generating the seed.
+  matches = pattern: value: builtins.isString value && builtins.match pattern value != null;
+  validRepo =
+    repo:
+    builtins.isAttrs repo
+    &&
+      builtins.attrNames repo == [
+        "guid"
+        "id"
+        "uri"
+      ]
+    && matches "[A-Za-z0-9][A-Za-z0-9._-]*" repo.id
+    && matches "(/[^[:space:]]+|sftp:([A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+:[^@[:space:]]+)" repo.uri
+    && matches "[0-9a-f]{64}" repo.guid;
+  repos =
+    if !builtins.isList backrestRepos || backrestRepos == [ ] || !lib.all validRepo backrestRepos then
+      throw "backrest-repos.json must be a nonempty array of entries with only id, local or SFTP uri and 64-character hexadecimal guid."
+    else if
+      !lib.all (key: lib.allUnique (map (repo: repo.${key}) backrestRepos)) [
+        "id"
+        "uri"
+        "guid"
+      ]
+    then
+      throw "Each Backrest id, uri and guid must be unique in backrest-repos.json."
+    else
+      backrestRepos;
   instance = secrets.hostname;
 
   repoToJson = repo: {
     id = repo.id;
     uri = repo.uri;
     guid = repo.guid;
-    env = [ "RESTIC_PASSWORD_FILE=/etc/restic/backrest-password-${repo.id}" ];
+    env = [ "RESTIC_PASSWORD_FILE=${resticCredential.passwordFile}" ];
   };
 
   # Seed file: instance + repos from Nix. Activation script merges this into
@@ -52,23 +80,10 @@ let
   '';
 in
 {
-  # Per-repo password files (from secrets.backrestRepos)
-  environment.etc = lib.mkMerge (
-    (map (repo: {
-      "restic/backrest-password-${repo.id}" = {
-        text = repo.password;
-        mode = "0600";
-      };
-    }) repos)
-    ++ [
-      {
-        "backrest/repos-from-nix.json" = {
-          text = reposFromNix;
-          mode = "0600";
-        };
-      }
-    ]
-  );
+  environment.etc."backrest/repos-from-nix.json" = {
+    text = reposFromNix;
+    mode = "0600";
+  };
 
   system.activationScripts.backrestConfig = {
     deps = [ "etc" ];
@@ -84,6 +99,7 @@ in
 
   systemd.services.backrest = {
     description = "Backrest – Web UI for restic repositories";
+    restartTriggers = [ config.environment.etc."backrest/repos-from-nix.json".source ];
     after = [
       "network.target"
       "local-fs.target"
@@ -92,6 +108,7 @@ in
 
     serviceConfig = {
       Type = "simple";
+      ExecStartPre = resticCredential.passwordCheck;
       Restart = "on-failure";
       Environment = [
         "BACKREST_CONFIG=/etc/backrest/config.json"

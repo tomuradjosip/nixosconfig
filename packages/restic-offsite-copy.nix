@@ -1,18 +1,4 @@
-# Restic Offsite Copy Script
-#
-# Purpose: Copy local Restic snapshots to a remote Hetzner Storage Box
-#
-# Features:
-# - Copies new snapshots from local to remote repo via SFTP
-# - Stale-lock cleanup and initialization of missing repositories
-# - Configurable retention policy for remote repo
-# - Comprehensive logging with timestamps
-# - Proper error handling
-#
-# Usage:
-# - Scheduled via OnSuccess or independent client timers
-# - Manual execution: sudo restic-offsite-copy
-# - Logs: journalctl -u restic-offsite-copy
+# Use systemctl start restic-offsite-copy.service so dependencies and locking apply.
 
 {
   pkgs,
@@ -23,13 +9,9 @@
   sshUser,
   sshHost,
   backupTag,
-  keepDaily,
-  keepWeekly,
-  keepMonthly,
   logDir,
   cacheDir,
-  # Client mirrors record completion only after a successful copy and prune.
-  successStamp ? null,
+  successStamp,
   sourceMount ? null,
 }:
 
@@ -51,10 +33,8 @@ pkgs.writeShellApplication {
     REMOTE_REPO="${remoteRepositoryPath}"
     export RESTIC_CACHE_DIR="${cacheDir}"
 
-    # restic copy needs the password for both repos
-    # RESTIC_PASSWORD is set via EnvironmentFile for the destination repo
-    # RESTIC_FROM_PASSWORD is needed for the source (local) repo — same password
-    export RESTIC_FROM_PASSWORD="$RESTIC_PASSWORD"
+    # Restic uses a separate option for the source side of a copy.
+    export RESTIC_FROM_PASSWORD_FILE="$RESTIC_PASSWORD_FILE"
 
     # Logging setup
     LOG_DIR="${logDir}"
@@ -110,26 +90,13 @@ pkgs.writeShellApplication {
       "$snapshot"
 
     # Restic can skip a snapshot that disappeared during concurrent retention.
-    # Verify its persistent ID on the destination before allowing prune.
+    # Verify its persistent ID on the destination before recording success.
     original=$(jq -er '.[0] | .original // .id' <<< "$latest")
     restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" --retry-lock 30m snapshots --tag "${backupTag}" --json |
       jq -e --arg id "$original" 'any(.[]; .id == $id or .original == $id)' >/dev/null
+    printf '%s\n' "$original" > "${successStamp}.tmp"
+    mv -f "${successStamp}.tmp" "${successStamp}"
     echo "Snapshot copy verified"
-
-    # Cleanup old snapshots on remote
-    echo "Cleaning up old remote snapshots..."
-    restic -r "$REMOTE_REPO" -o sftp.command="$SFTP_CMD" forget \
-      --retry-lock 30m \
-      --verbose \
-      --tag "${backupTag}" \
-      --keep-daily ${toString keepDaily} \
-      --keep-weekly ${toString keepWeekly} \
-      --keep-monthly ${toString keepMonthly} \
-      --prune
-
-    ${pkgs.lib.optionalString (successStamp != null) ''touch "${successStamp}"''}
-
-    echo "Remote snapshot cleanup completed"
 
     echo "----------------------------------------"
     echo "Offsite copy completed successfully at $(date)"

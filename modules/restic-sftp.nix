@@ -1,4 +1,5 @@
 {
+  config,
   lib,
   pkgs,
   secrets,
@@ -6,49 +7,57 @@
 }:
 
 let
-  clients = lib.mapAttrs' (
-    name:
+  clients = config.services.resticSftp.clients;
+  accounts = lib.mapAttrs' (_: client: lib.nameValuePair client.user client) clients;
+  derived =
+    default:
+    lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      inherit default;
+    };
+
+  clientType = lib.types.submodule (
+    { name, config, ... }:
     {
-      repository,
-      publicKey ? null,
-      offsite ? false,
-      backupTag ? repository,
-      maxSnapshotAgeHours ? 72,
-    }:
-    let
-      user = "restic-${name}";
-    in
-    if builtins.match "[a-z0-9][a-z0-9-]{0,24}" name == null then
-      throw "resticSftp names must be 1–25 lowercase letters, digits or hyphens and cannot start with a hyphen."
-    # Leave room for the temporary directory's leading dot and .XXXXXXXX suffix.
-    else if builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,244}" repository == null then
-      throw "resticSftp.${name}.repository must be a single directory name of up to 245 characters, starting with a letter or digit and containing only letters, digits, dots, underscores or hyphens."
-    else if !builtins.isBool offsite then
-      throw "resticSftp.${name}.offsite must be true or false."
-    else if !builtins.isInt maxSnapshotAgeHours || maxSnapshotAgeHours < 1 then
-      throw "resticSftp.${name}.maxSnapshotAgeHours must be a positive integer."
-    else if builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" backupTag == null then
-      throw "resticSftp.${name}.backupTag must be a single tag using letters, digits, dots, underscores or hyphens."
-    else
-      lib.nameValuePair user {
-        inherit publicKey;
-        jail = "/run/${user}";
-        repo = repository;
-      }
-  ) (secrets.resticSftp or { });
+      options = {
+        repository = lib.mkOption {
+          # Reserve space for the temporary directory's leading dot and .XXXXXXXX suffix.
+          type = lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9._-]{0,244}";
+        };
+        publicKey = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Ed25519 public key. Null disables new logins.";
+        };
+        offsite = lib.mkEnableOption "daily replication to Hetzner";
+        backupTag = lib.mkOption {
+          type = lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9._-]*";
+          default = config.repository;
+        };
+        maxSnapshotAgeHours = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 72;
+        };
+
+        user = derived "restic-${name}";
+        localRepositoryPath = derived "/bulk/backup/${config.repository}";
+        jail = derived "/run/${config.user}";
+        sourceMount = derived "${config.jail}/repo";
+        mountName = derived "restic-sftp-${name}-mount";
+      };
+    }
+  );
 
   # Compare key material only. Comments can differ for the same key.
   keyIds = lib.mapAttrsToList (
-    user:
+    _:
     { publicKey, ... }:
     let
       match = builtins.match "ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43})( [^\n\r]*)?" publicKey;
     in
-    if match == null then
-      throw "Expected a single Ed25519 public key for ${user}."
-    else
-      builtins.head match
-  ) (lib.filterAttrs (_: client: client.publicKey != null) clients);
+    if match == null then null else builtins.head match
+  ) (lib.filterAttrs (_: client: client.publicKey != null) accounts);
 
   disks = lib.imap (i: _: "data${toString i}") secrets.diskIds.bulkData;
   storage = [ "bulk.mount" ] ++ map (disk: "mnt-${disk}.mount") disks;
@@ -90,89 +99,64 @@ let
       Match all
     '';
 
-  # MergerFS can start even when a branch is an ordinary directory on the
-  # ephemeral root. Require every data disk as well as the pool itself.
   mkService =
-    user:
-    { jail, repo, ... }:
-    {
-      description = "Bind ${repo} into the SFTP jail for ${user}";
+    _: client:
+    let
+      mount = pkgs.callPackage ../packages/restic-sftp-mount.nix {
+        inherit disks;
+        inherit (client) user localRepositoryPath sourceMount;
+      };
+    in
+    lib.nameValuePair client.mountName {
+      description = "Bind ${client.repository} into the SFTP jail for ${client.user}";
       wantedBy = [ "multi-user.target" ];
       bindsTo = storage;
       after = storage;
-      path = [ pkgs.util-linux ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         UMask = "0077";
-        ExecStop = "${pkgs.util-linux}/bin/umount ${jail}/repo";
+        ExecStart = "${mount}/bin/restic-sftp-mount";
+        ExecStop = "${pkgs.util-linux}/bin/umount ${client.sourceMount}";
       };
-
-      # Bind the checked working directory, avoiding a second lookup through
-      # the administrator-writable /bulk/backup parent.
-      script = ''
-        set -euo pipefail
-        fail() { echo "$*" >&2; exit 1; }
-        check_dir() {
-          [[ -d "$1" && ! -L "$1" && $(stat -c '%u:%g:%a' "$1") == "$2" ]] ||
-            fail "Expected directory $1 with UID:GID:mode $2"
-        }
-        check_mount() {
-          # Match the entire result. Filtering by type can hide an overmount.
-          [[ $(findmnt -rn -M "$1" -o TARGET,FSTYPE,VFS-OPTIONS | cut -d, -f1) == "$1 $2 rw" ]] ||
-            fail "Expected one writable $2 mount at $1"
-        }
-
-        check_mount /bulk fuse.mergerfs
-        for disk in ${lib.concatStringsSep " " disks}; do
-          check_mount "/mnt/$disk" ext4
-        done
-        cd -P /bulk/backup
-        pool=$(stat -c %d .)
-        [[ $(pwd -P) == /bulk/backup && $(stat -c %d /bulk) == "$pool" ]] ||
-          fail "Expected /bulk/backup on the pool"
-
-        jail=${jail}
-        if [[ ! -e $jail ]]; then mkdir -m 0755 "$jail"; fi
-        check_dir "$jail" 0:0:755
-        if [[ ! -e $jail/repo ]]; then mkdir -m 0000 "$jail/repo"; fi
-        check_dir "$jail/repo" 0:0:0
-
-        repo=${repo}
-        if [[ ! -e $repo && ! -L $repo ]]; then
-          new=$(mktemp -d .${repo}.XXXXXXXX)
-          chown --no-dereference --from=0:0 ${user}:${user} "$new"
-          mv -T --no-copy --update=none-fail "$new" "$repo"
-        fi
-        [[ ! -L $repo ]] || fail "Refusing symlink $repo"
-        cd -P "$repo"
-        check_dir . "$(id -u ${user}):$(id -g ${user}):700"
-        [[ $(pwd -P) == /bulk/backup/$repo && $(stat -c %d .) == "$pool" ]] ||
-          fail "Expected repository on the pool"
-        mount --no-canonicalize -o bind,nosuid,nodev,noexec . "$jail/repo"
-      '';
     };
-
 in
-lib.mkIf (secrets.diskIds ? bulkData && clients != { }) {
-  assertions = [
-    {
-      assertion = lib.allUnique (lib.mapAttrsToList (_: client: client.repo) clients);
-      message = "Each resticSftp client needs a separate repository under /bulk/backup.";
-    }
-    {
-      assertion =
-        lib.allUnique keyIds && lib.all (key: !(lib.any (lib.hasInfix key) secrets.sshKeys)) keyIds;
-      message = "Each resticSftp client needs a dedicated key distinct from the administrator's keys.";
-    }
-  ];
+{
+  options.services.resticSftp.clients = lib.mkOption {
+    type = lib.types.attrsOf clientType;
+    default = { };
+    description = "Isolated Restic repositories served over SFTP.";
+    apply =
+      entries:
+      if !(secrets.diskIds ? bulkData) then
+        { }
+      else if
+        lib.all (name: builtins.match "[a-z0-9][a-z0-9-]{0,24}" name != null) (builtins.attrNames entries)
+      then
+        entries
+      else
+        throw "resticSftp names must be 1–25 lowercase letters, digits or hyphens and cannot start with a hyphen.";
+  };
 
-  users.groups = lib.mapAttrs (_: _: { }) clients;
-  users.users = lib.mapAttrs mkUser clients;
-  systemd.services = lib.mapAttrs mkService clients;
+  config = lib.mkIf (clients != { }) {
+    assertions = [
+      {
+        assertion = lib.allUnique (lib.mapAttrsToList (_: client: client.repository) clients);
+        message = "Each resticSftp client needs a separate repository under /bulk/backup.";
+      }
+      {
+        assertion = lib.all (key: key != null) keyIds && lib.allUnique keyIds;
+        message = "Ed25519 public keys must be valid and unique among resticSftp clients.";
+      }
+    ];
 
-  # Keep all Match blocks after the global directives in networking.nix.
-  services.openssh.extraConfig = lib.mkAfter (
-    lib.concatStringsSep "\n" (lib.mapAttrsToList mkMatch clients)
-  );
+    users.groups = lib.mapAttrs (_: _: { }) accounts;
+    users.users = lib.mapAttrs mkUser accounts;
+    systemd.services = lib.mapAttrs' mkService clients;
+
+    # Keep all Match blocks after the global directives in networking.nix.
+    services.openssh.extraConfig = lib.mkAfter (
+      lib.concatStringsSep "\n" (lib.mapAttrsToList mkMatch accounts)
+    );
+  };
 }

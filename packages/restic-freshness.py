@@ -13,15 +13,14 @@ HOUR = 3600
 
 
 def snapshots(client, ssh=None, allow_missing=False):
-    repo = client.get("sourceMount", client["localRepositoryPath"])
     args = ["restic", "--no-lock", "--no-cache"]
     if ssh:
         repo = client["remoteRepositoryPath"]
         args += ["-o", "sftp.command=" + ssh]
-    elif "sourceMount" in client and not (
-        os.path.ismount(repo) and os.path.samefile(repo, client["localRepositoryPath"])
-    ):
-        raise ValueError("repository mount unavailable")
+    else:
+        repo = client.get("sourceMount")
+        if not (repo and os.path.ismount(repo) and os.path.samefile(repo, client["localRepositoryPath"])):
+            raise ValueError("repository mount unavailable")
 
     args += ["-r", repo, "snapshots", "--tag", client["backupTag"], "--json"]
     result = subprocess.run(args, capture_output=True, timeout=90)

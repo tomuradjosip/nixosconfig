@@ -43,6 +43,15 @@ class FreshnessTest(unittest.TestCase):
         with patch.dict(check.__globals__, snapshots=Mock(side_effect=answers)):
             return {k for k, v in check(self.client, "ssh", NOW).items() if v}
 
+    def test_local_probe_requires_the_matching_mount(self):
+        client = dict(self.client, localRepositoryPath=str(self.root), backupTag="office")
+        with patch("subprocess.run") as run:
+            for case in [client, dict(client, sourceMount=str(self.root)), dict(client, sourceMount="/")]:
+                with self.subTest(mount=case.get("sourceMount")):
+                    with self.assertRaisesRegex(ValueError, "repository mount unavailable"):
+                        monitor["snapshots"](case)
+            run.assert_not_called()
+
     def test_latest_only_copy_does_not_require_intermediate_snapshots(self):
         local = [snap(40, "a"), snap(10, "b"), snap(2, "c")]
         self.assertFalse(self.problems(local, [snap(10, "other", "b")]))

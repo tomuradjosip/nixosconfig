@@ -10,6 +10,18 @@ let
   appdata = "/containers/homelab/appdata";
   dumpDir = "${appdata}/database-dumps";
 
+  storageBox = {
+    sshUser = secrets.storageBoxUser;
+    sshHost = "${secrets.storageBoxUser}.your-storagebox.de";
+    sshPort = 23;
+  };
+  remoteRepository = repository: "sftp:${storageBox.sshUser}@${storageBox.sshHost}:./${repository}";
+  clientRetention = {
+    keepDaily = 7;
+    keepWeekly = 4;
+    keepMonthly = 6;
+  };
+
   #############################################################################
   # RESTIC BACKUP CONFIGURATION
   #
@@ -109,8 +121,7 @@ let
     #############################################################################
 
     offsite = {
-      repositoryPath = "sftp:${secrets.storageBoxUser}@${secrets.storageBoxUser}.your-storagebox.de:./nixos-server";
-      sshPort = 23; # Hetzner Storage Box uses port 23
+      repositoryPath = remoteRepository "nixos-server";
       keepDaily = 7;
       keepWeekly = 4;
       keepMonthly = 12;
@@ -186,23 +197,6 @@ let
   };
 
   #############################################################################
-  # LAPTOP-JOSIP REPO OFFSITE COPY
-  #
-  # Copies the existing Restic repo at /bulk/backup/laptop-josip to Hetzner
-  # Storage Box (same password as other repos).
-  #############################################################################
-
-  laptopJosipOffsite = {
-    localRepositoryPath = "/bulk/backup/laptop-josip";
-    remoteRepositoryPath = "sftp:${secrets.storageBoxUser}@${secrets.storageBoxUser}.your-storagebox.de:./laptop-josip";
-    sshPort = 23;
-    backupTag = "macos-laptop"; # Tag used in the source repo for snapshots to copy
-    keepDaily = 7;
-    keepWeekly = 4;
-    keepMonthly = 6;
-  };
-
-  #############################################################################
   # MEDIA BACKUP CONFIGURATION
   #
   # Backs up media files directly to a separate Restic repo on Hetzner.
@@ -210,8 +204,7 @@ let
   #############################################################################
 
   mediaBackupConfig = {
-    repositoryPath = "sftp:${secrets.storageBoxUser}@${secrets.storageBoxUser}.your-storagebox.de:./restic-media";
-    sshPort = 23;
+    repositoryPath = remoteRepository "restic-media";
 
     # What to backup (add/remove paths as needed)
     backupPaths = [
@@ -229,20 +222,21 @@ let
     keepMonthly = 6;
   };
 
-  resticMediaBackupPackage = pkgs.callPackage ../packages/restic-media-backup.nix {
-    remoteRepositoryPath = mediaBackupConfig.repositoryPath;
-    sshPort = mediaBackupConfig.sshPort;
-    sshUser = secrets.storageBoxUser;
-    sshHost = "${secrets.storageBoxUser}.your-storagebox.de";
-    backupPaths = mediaBackupConfig.backupPaths;
-    excludePatterns = mediaBackupConfig.excludePatterns;
-    backupTag = mediaBackupConfig.backupTag;
-    keepDaily = mediaBackupConfig.keepDaily;
-    keepWeekly = mediaBackupConfig.keepWeekly;
-    keepMonthly = mediaBackupConfig.keepMonthly;
-    logDir = backupConfig.logDir;
-    cacheDir = backupConfig.cacheDir;
-  };
+  resticMediaBackupPackage = pkgs.callPackage ../packages/restic-media-backup.nix (
+    storageBox
+    // {
+      remoteRepositoryPath = mediaBackupConfig.repositoryPath;
+      inherit (mediaBackupConfig)
+        backupPaths
+        excludePatterns
+        backupTag
+        keepDaily
+        keepWeekly
+        keepMonthly
+        ;
+      inherit (backupConfig) logDir cacheDir;
+    }
+  );
 
   preBackupDumpsPackage = pkgs.callPackage ../packages/pre-backup-dumps.nix {
     podmanUser = secrets.username;
@@ -250,18 +244,21 @@ let
     postgresDumps = backupConfig.postgresDumps;
   };
 
-  resticOffsiteCopyPackage = pkgs.callPackage ../packages/restic-offsite-copy.nix {
+  offsiteCopy =
+    args:
+    pkgs.callPackage ../packages/restic-offsite-copy.nix (
+      storageBox
+      // {
+        inherit (backupConfig) logDir cacheDir;
+      }
+      // args
+    );
+
+  resticOffsiteCopyPackage = offsiteCopy {
     localRepositoryPath = backupConfig.repositoryPath;
     remoteRepositoryPath = backupConfig.offsite.repositoryPath;
-    sshPort = backupConfig.offsite.sshPort;
-    sshUser = secrets.storageBoxUser;
-    sshHost = "${secrets.storageBoxUser}.your-storagebox.de";
-    backupTag = backupConfig.backupTag;
-    keepDaily = backupConfig.offsite.keepDaily;
-    keepWeekly = backupConfig.offsite.keepWeekly;
-    keepMonthly = backupConfig.offsite.keepMonthly;
-    logDir = backupConfig.logDir;
-    cacheDir = backupConfig.cacheDir;
+    inherit (backupConfig) backupTag;
+    inherit (backupConfig.offsite) keepDaily keepWeekly keepMonthly;
   };
 
   # Keep flock as the visible lock holder. Start the execution timeout only
@@ -277,52 +274,30 @@ let
       command
     ];
 
-  # SFTP clients have independent timers. Revoking a key must not stop an
-  # enabled mirror or silently drop its freshness checks.
-  clients = lib.mapAttrs (name: client: {
-    inherit (client) repository;
-    localRepositoryPath = "/bulk/backup/${client.repository}";
-    sourceMount = "/run/restic-${name}/repo";
-    expectedUnits = [
-      "restic-${name}.service"
-    ]
-    ++ lib.optional (client.offsite or false) "${mirrorName name}.timer";
-    remoteRepositoryPath = "sftp:${secrets.storageBoxUser}@${secrets.storageBoxUser}.your-storagebox.de:./${client.repository}";
-    backupTag = client.backupTag or client.repository;
-    offsite = client.offsite or false;
-    maxSnapshotAgeHours = client.maxSnapshotAgeHours or 72;
-  }) (lib.optionalAttrs (secrets.diskIds ? bulkData) (secrets.resticSftp or { }));
+  clients = lib.mapAttrs (
+    name: client:
+    client
+    // {
+      mountUnit = "${client.mountName}.service";
+      mirrorName = "restic-sftp-${name}-offsite-copy";
+      remoteRepositoryPath = remoteRepository client.repository;
+      successStamp = "${backupConfig.cacheDir}/${client.repository}.ok";
+    }
+  ) config.services.resticSftp.clients;
 
   mirrors = lib.filterAttrs (_: client: client.offsite) clients;
-  monitored = lib.filterAttrs (
-    name: client: client.offsite || (secrets.resticSftp.${name}.publicKey or null) != null
-  ) clients;
+  # Revoking a key must not stop an enabled mirror or its freshness checks.
+  monitored = lib.filterAttrs (_: client: client.offsite || client.publicKey != null) clients;
 
-  mac = laptopJosipOffsite // {
-    repository = builtins.baseNameOf laptopJosipOffsite.localRepositoryPath;
-    expectedUnits = [ "restic-laptop-josip-offsite-copy.timer" ];
-    offsite = true;
-    maxSnapshotAgeHours = 72;
+  clientSource = client: {
+    inherit (client)
+      localRepositoryPath
+      sourceMount
+      remoteRepositoryPath
+      backupTag
+      successStamp
+      ;
   };
-
-  successStamp = client: "${backupConfig.cacheDir}/${client.repository}.ok";
-
-  clientCopy =
-    client:
-    pkgs.callPackage ../packages/restic-offsite-copy.nix {
-      inherit (client) localRepositoryPath remoteRepositoryPath backupTag;
-      inherit (laptopJosipOffsite)
-        sshPort
-        keepDaily
-        keepWeekly
-        keepMonthly
-        ;
-      inherit (backupConfig) logDir cacheDir;
-      sshUser = secrets.storageBoxUser;
-      sshHost = "${secrets.storageBoxUser}.your-storagebox.de";
-      sourceMount = client.sourceMount or null;
-      successStamp = successStamp client;
-    };
 
   hetznerService = description: command: writableRepos: {
     inherit description;
@@ -348,31 +323,23 @@ let
     };
   };
 
-  clientService =
-    client:
-    hetznerService "Copy ${client.repository} Restic repo to Hetzner Storage Box"
-      "${clientCopy client}/bin/restic-offsite-copy"
-      [ (client.sourceMount or client.localRepositoryPath) ];
-
-  mirrorName = name: "restic-sftp-${name}-offsite-copy";
-  mirrorServices =
-    lib.mapAttrs' (
-      name: client:
-      let
-        service = clientService client;
-        mount = "restic-${name}.service";
-      in
-      lib.nameValuePair (mirrorName name) (
-        service
-        // {
-          bindsTo = [ mount ];
-          after = service.after ++ [ mount ];
-        }
-      )
-    ) mirrors
-    // {
-      restic-laptop-josip-offsite-copy = clientService mac;
-    };
+  mirrorServices = lib.mapAttrs' (
+    _: client:
+    let
+      copy = offsiteCopy (clientRetention // clientSource client);
+      service =
+        hetznerService "Copy ${client.repository} Restic repo to Hetzner Storage Box"
+          "${copy}/bin/restic-offsite-copy"
+          [ client.sourceMount ];
+    in
+    lib.nameValuePair client.mirrorName (
+      service
+      // {
+        bindsTo = [ client.mountUnit ];
+        after = service.after ++ [ client.mountUnit ];
+      }
+    )
+  ) mirrors;
 
   dailyTimer = time: description: {
     inherit description;
@@ -388,10 +355,15 @@ let
 
   freshnessConfig = pkgs.writeText "restic-clients.json" (
     builtins.toJSON {
-      sshCommand = "ssh ${secrets.storageBoxUser}@${secrets.storageBoxUser}.your-storagebox.de -p ${toString laptopJosipOffsite.sshPort} -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 -s sftp";
-      clients = map (client: client // { successStamp = successStamp client; }) (
-        [ mac ] ++ builtins.attrValues monitored
-      );
+      sshCommand = "ssh ${storageBox.sshUser}@${storageBox.sshHost} -p ${toString storageBox.sshPort} -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 -s sftp";
+      clients = lib.mapAttrsToList (
+        _: client:
+        clientSource client
+        // {
+          inherit (client) repository offsite maxSnapshotAgeHours;
+          expectedUnits = [ client.mountUnit ] ++ lib.optional client.offsite "${client.mirrorName}.timer";
+        }
+      ) monitored;
     }
   );
 
@@ -417,20 +389,15 @@ in
         !(builtins.elem client.remoteRepositoryPath [
           backupConfig.offsite.repositoryPath
           mediaBackupConfig.repositoryPath
-          laptopJosipOffsite.remoteRepositoryPath
         ])
       ) (builtins.attrValues mirrors);
       message = "An SFTP mirror cannot use an existing Hetzner backup destination.";
     }
     {
-      assertion = lib.all (
-        client:
-        !(builtins.elem "/bulk/backup/${client.repository}" [
-          backupConfig.repositoryPath
-          laptopJosipOffsite.localRepositoryPath
-        ])
-      ) (builtins.attrValues (secrets.resticSftp or { }));
-      message = "A resticSftp repository conflicts with an existing backup job in backup.nix.";
+      assertion = lib.all (client: client.localRepositoryPath != backupConfig.repositoryPath) (
+        builtins.attrValues clients
+      );
+      message = "A resticSftp repository conflicts with the server backup.";
     }
   ];
 

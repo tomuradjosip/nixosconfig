@@ -47,11 +47,14 @@ Disposable GitHub Actions runners on an isolated NAT network: **[CI runner platf
 
 Add a client in `/etc/secrets/config/secrets.nix` using the [template](../../secrets.nix.template).
 The `office` example creates `restic-office` and exposes `/bulk/backup/desktop-office`
-as `/repo`. Each client needs its own directory and key. Changing `repository` does
-not move existing backups.
+as `/repo`. Backup clients must use separate directories and keys. One client
+can reuse an administrator key. Changing `repository` does not move existing backups.
 
-Run `rbt`, check that `ls /` over SFTP shows only `repo`, then run `rb`. Initialize
-`sftp:restic-office@192.168.10.7:/repo` once with the shared Restic password.
+Run `rbt`, check that `ls /` over SFTP shows only `repo`, then run `rb`.
+Use `sftp:restic-office@192.168.10.7:/repo` with the shared Restic password.
+Initialize only new repositories. An existing repository must belong to the
+client account and group, with mode `0700` on its top-level directory.
+
 Tag snapshots with the repository name or set `backupTag` to match the client.
 Set `offsite = true;` to copy the latest tagged snapshot to Hetzner each day.
 Retention is 7 daily, 4 weekly and 6 monthly.
@@ -69,7 +72,7 @@ find the PID with `sudo lslocks | grep restic-hetzner` and run `systemctl status
 
 Grafana alerts via Telegram on failures, snapshots older than `maxSnapshotAgeHours`
 (default 72), a missed copy (30 hours) or a mirror lagging by 36 hours.
-Check `journalctl -u restic-freshness -u restic-sftp-office-offsite-copy` for details.
+Check `journalctl -u restic-freshness -u 'restic-sftp-office-*'` for details.
 
 ### Database backups
 

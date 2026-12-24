@@ -31,6 +31,8 @@ in
     ./modules/ci-runner-provisioner.nix
   ];
 
+  services.resticSftp.clients = secrets.resticSftp or { };
+
   # Ephemeral GitHub Actions runner platform (libvirt VMs).
   # Two independently labelled pools share one host-wide guest ceiling so a
   # long-running agent cannot starve PR CI (and vice versa under hostMaxGuests).

@@ -26,9 +26,12 @@
         "read only" = "no";
         "guest ok" = "no";
         "force user" = secrets.username;
+        # Vetoes match names at every depth. Don't follow aliases into private
+        # trees or recursively delete vetoed content with a parent directory.
         "veto files" =
-          "/.DS_Store/._.*/.Trashes/.TemporaryItems/.Spotlight-V100/.fseventsd/.VolumeIcon.icns/.DocumentRevisions-V100/.ql_*/";
-        "delete veto files" = "yes";
+          "/backup/mikrotik/.DS_Store/._.*/.Trashes/.TemporaryItems/.Spotlight-V100/.fseventsd/.VolumeIcon.icns/.DocumentRevisions-V100/.ql_*/";
+        "delete veto files" = "no";
+        "follow symlinks" = "no";
       };
     };
   };

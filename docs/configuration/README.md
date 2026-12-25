@@ -52,6 +52,12 @@ The owner confirmed these decisions on 2026-12-24 and 2026-12-25. Treat them as 
 - **SSH key reuse is intentional.** One SFTP client may share the administrator key. The administrator login retains its full privileges. The SFTP restrictions apply to the backup login only. Do not propose a separate administrator and backup key again.
 - **Monitoring stays on the server.** The owner accepts that a complete outage can silence Telegram alerts. An external heartbeat is deliberately out of scope.
 
+### Backup access through file shares
+
+The [Samba bulk share](../../modules/samba.nix) blocks names matching `backup` or `mikrotik` at any depth and refuses to follow symlinks. Deleting a directory over SMB can fail if it contains vetoed files, including hidden macOS metadata.
+
+The homelab Filebrowser and Filestash Quadlets cover the two top-level directories with empty read-only mounts. Keep those masks when changing the container paths. These restrictions apply to the sharing services only. Host access, SFTP jails and backup jobs keep their existing paths and permissions.
+
 ### Shared Restic password
 
 All server-side Restic jobs and Backrest use `/etc/secrets/restic/password`. The file contains one line with the existing password, with no variable name or shell quotes. Root owns both the directory (0700) and file (0600). The existing `/etc/secrets` persistence mapping keeps the file under `/persist`. Nix generates only a path reference. Replication uses that same file for source and destination.

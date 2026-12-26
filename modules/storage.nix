@@ -241,6 +241,15 @@ in
       exclude .DS_Store
       exclude *.!sync
 
+      # Live SQLite sidecars can shrink to zero. These databases have separate
+      # dumps in backup.nix. Keep archived databases and their sidecars together.
+      exclude /media/calibre-web/library/metadata.db-wal
+      exclude /media/calibre-web/library/metadata.db-shm
+      exclude /media/calibre-web/library/.calnotes/notes.db-wal
+      exclude /media/calibre-web/library/.calnotes/notes.db-shm
+      exclude /media/storyteller/storyteller.db-wal
+      exclude /media/storyteller/storyteller.db-shm
+
       # Auto-save content file
       autosave 500
     '';
